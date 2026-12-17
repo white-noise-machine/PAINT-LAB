@@ -26,13 +26,38 @@
   </header>
 
   <aside id="tools">
-    <button class="tool active" data-tool="pick" title="Pick/Move (V)">V</button>
-    <button class="tool" data-tool="rect" title="Rectangle Select (S)">S</button>
-    <button class="tool" data-tool="wand" title="Magic Wand (W)">W</button>
-    <button class="tool" data-tool="move" title="Move Pixels (M)">M</button>
-    <div class="tool-sep"></div>
-    <button class="tool" data-cmd="transform" title="Transform selection (T)">T</button>
-    <button class="tool" data-cmd="crop" title="Crop to selection">⌧</button>
+    <button class="tool active" data-tool="pick" title="Pick/Move (V)">
+      <svg viewBox="0 0 20 20"><path d="M4 3 L4 15 L7.5 12 L9.5 16.5 L11.5 15.5 L9.5 11 L14 11 Z" fill="#6ab6ff" stroke="#000" stroke-width="1" stroke-linejoin="round"/></svg>
+    </button>
+    <button class="tool" data-tool="rect" title="Rectangle Select (S)">
+      <svg viewBox="0 0 20 20"><rect x="3.5" y="4.5" width="13" height="11" fill="none" stroke="#e8e8e8" stroke-width="1.2" stroke-dasharray="2 1.5"/></svg>
+    </button>
+    <button class="tool" data-tool="wand" title="Magic Wand (W)">
+      <svg viewBox="0 0 20 20">
+        <line x1="4" y1="16" x2="13" y2="7" stroke="#8a4a1a" stroke-width="1.6" stroke-linecap="round"/>
+        <path d="M13 3 L14 6 L17 7 L14 8 L13 11 L12 8 L9 7 L12 6 Z" fill="#ffd34a" stroke="#8a4a1a" stroke-width="0.8" stroke-linejoin="round"/>
+      </svg>
+    </button>
+    <button class="tool" data-tool="move" title="Move Pixels (M)">
+      <svg viewBox="0 0 20 20">
+        <path d="M10 2 L13 5 L11 5 L11 9 L15 9 L15 7 L18 10 L15 13 L15 11 L11 11 L11 15 L13 15 L10 18 L7 15 L9 15 L9 11 L5 11 L5 13 L2 10 L5 7 L5 9 L9 9 L9 5 L7 5 Z" fill="#d6d6d6" stroke="#000" stroke-width="0.8" stroke-linejoin="round"/>
+      </svg>
+    </button>
+    <button class="tool" data-cmd="transform" title="Transform / Resize selection (T)">
+      <svg viewBox="0 0 20 20">
+        <rect x="4.5" y="4.5" width="11" height="11" fill="none" stroke="#e8e8e8" stroke-width="1" stroke-dasharray="2 1.5"/>
+        <rect x="2.5" y="2.5" width="3" height="3" fill="#fff" stroke="#000" stroke-width="0.8"/>
+        <rect x="14.5" y="2.5" width="3" height="3" fill="#fff" stroke="#000" stroke-width="0.8"/>
+        <rect x="2.5" y="14.5" width="3" height="3" fill="#fff" stroke="#000" stroke-width="0.8"/>
+        <rect x="14.5" y="14.5" width="3" height="3" fill="#fff" stroke="#000" stroke-width="0.8"/>
+      </svg>
+    </button>
+    <button class="tool" data-cmd="crop" title="Crop to selection">
+      <svg viewBox="0 0 20 20">
+        <path d="M5 1 L5 15 L18 15" fill="none" stroke="#e8e8e8" stroke-width="1.6" stroke-linecap="square"/>
+        <path d="M2 5 L15 5 L15 18" fill="none" stroke="#e8e8e8" stroke-width="1.6" stroke-linecap="square"/>
+      </svg>
+    </button>
   </aside>
 
   <main id="viewport">
