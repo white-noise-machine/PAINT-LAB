@@ -104,8 +104,15 @@ body {
   padding: 2px; font: inherit;
 }
 #selection-info { color: var(--accent); min-width: 120px; }
+.opt-btn {
+  background: var(--bg-3); color: var(--fg);
+  border: 1px solid var(--line);
+  padding: 2px 8px; cursor: pointer; font: inherit;
+  border-radius: 2px;
+}
+.opt-btn:hover { background: var(--bg-4); }
+.opt-btn[disabled] { opacity: 0.35; cursor: default; }
 
-#stage.cross { cursor: crosshair; }
 
 #viewport {
   grid-area: view;
@@ -120,8 +127,18 @@ body {
   image-rendering: pixelated;
   cursor: default;
 }
-#stage.panning { cursor: grabbing; }
-#stage.pick { cursor: crosshair; }
+#stage { cursor: default; }
+#stage.cur-pick    { cursor: default; }
+#stage.cur-cross   { cursor: crosshair; }
+#stage.cur-wand    {
+  cursor:
+    url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'><defs><radialGradient id='g' cx='50%25' cy='50%25' r='50%25'><stop offset='0%25' stop-color='%23fff4b0' stop-opacity='0.95'/><stop offset='55%25' stop-color='%23ffcb3a' stop-opacity='0.55'/><stop offset='100%25' stop-color='%23ff8a1e' stop-opacity='0'/></radialGradient></defs><circle cx='22' cy='11' r='10' fill='url(%23g)'/><line x1='8' y1='26' x2='20' y2='14' stroke='white' stroke-width='4' stroke-linecap='round'/><line x1='8' y1='26' x2='20' y2='14' stroke='%232a1405' stroke-width='2.4' stroke-linecap='round'/><path d='M5 5 L6.6 10 L11.5 11 L6.6 12 L5 17 L3.4 12 L-1.5 11 L3.4 10 Z' transform='translate(17 0)' fill='%23ffe066' stroke='white' stroke-width='2' stroke-linejoin='round'/><path d='M5 5 L6.6 10 L11.5 11 L6.6 12 L5 17 L3.4 12 L-1.5 11 L3.4 10 Z' transform='translate(17 0)' fill='%23ffe066' stroke='%232a1405' stroke-width='0.8' stroke-linejoin='round'/></svg>") 22 11,
+    crosshair;
+}
+#stage.cur-move    { cursor: move; }
+#stage.cur-erase   { cursor: crosshair; }
+#stage.cur-ctrl    { cursor: cell; }
+#stage.panning     { cursor: grabbing; }
 
 #hover-label {
   position: absolute;

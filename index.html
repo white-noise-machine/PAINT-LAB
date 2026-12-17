@@ -38,6 +38,12 @@
         <path d="M13 3 L14 6 L17 7 L14 8 L13 11 L12 8 L9 7 L12 6 Z" fill="#ffd34a" stroke="#8a4a1a" stroke-width="0.8" stroke-linejoin="round"/>
       </svg>
     </button>
+    <button class="tool" data-tool="erase" title="Eraser (E)">
+      <svg viewBox="0 0 20 20">
+        <path d="M11 3 L17 9 L10 16 L5 16 L2 13 L11 3 Z" fill="#ff8ab0" stroke="#4a1030" stroke-width="0.9" stroke-linejoin="round"/>
+        <path d="M6 10 L10 14" stroke="#4a1030" stroke-width="0.9" fill="none"/>
+      </svg>
+    </button>
     <button class="tool" data-tool="move" title="Move Pixels (M)">
       <svg viewBox="0 0 20 20">
         <path d="M10 2 L13 5 L11 5 L11 9 L15 9 L15 7 L18 10 L15 13 L15 11 L11 11 L11 15 L13 15 L10 18 L7 15 L9 15 L9 11 L5 11 L5 13 L2 10 L5 7 L5 9 L9 9 L9 5 L7 5 Z" fill="#d6d6d6" stroke="#000" stroke-width="0.8" stroke-linejoin="round"/>
@@ -65,12 +71,21 @@
     <div id="hover-label"></div>
     <div id="flash-overlay"></div>
     <div id="tool-options">
+      <div class="opt-group" data-for="erase">
+        <label>Size <input id="erase-size" type="number" min="1" max="500" value="20" style="width:52px"></label>
+        <label>Hardness <input id="erase-hardness" type="range" min="0" max="100" value="80" style="width:80px"><span id="erase-hardness-val">80</span>%</label>
+        <label>Opacity <input id="erase-opacity" type="range" min="1" max="100" value="100" style="width:80px"><span id="erase-opacity-val">100</span>%</label>
+      </div>
       <div class="opt-group" data-for="wand">
         <label>Tol <input id="wand-tolerance" type="number" min="0" max="255" value="32" style="width:48px"></label>
         <label><input id="wand-contig" type="checkbox" checked> Contiguous</label>
         <label><input id="wand-sample-all" type="checkbox"> Sample all layers</label>
       </div>
       <div class="opt-group" data-for="any">
+        <button id="btn-invert" class="opt-btn" data-cmd="invert" title="Invert selection (Ctrl+I)">⊕ Invert</button>
+        <button id="btn-deselect" class="opt-btn" data-cmd="deselect" title="Deselect (Ctrl+D)">× Deselect</button>
+        <label>Feather <input id="feather-radius" type="number" min="0" max="100" value="2" style="width:40px"></label>
+        <button id="btn-feather" class="opt-btn" data-cmd="feather" title="Feather selection by N px">Apply</button>
         <span id="selection-info"></span>
       </div>
     </div>
@@ -129,6 +144,7 @@
 <script src="js/render.js"></script>
 <script src="js/hittest.js"></script>
 <script src="js/resize.js"></script>
+<script src="js/eraser.js"></script>
 <script src="js/tools.js"></script>
 <script src="js/layers_panel.js"></script>
 <script src="js/fileio.js"></script>

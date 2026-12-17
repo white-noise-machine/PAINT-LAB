@@ -50,18 +50,10 @@ var Selection = (function () {
     return normalize(out);
   }
 
-  // Threshold alpha to 0/255 so "in"/"out" is unambiguous downstream.
-  function normalize(mask) {
-    var ctx = mask.getContext('2d');
-    var w = mask.width, h = mask.height;
-    var img = ctx.getImageData(0, 0, w, h);
-    var d = img.data;
-    for (var i = 3; i < d.length; i += 4) {
-      d[i] = d[i] >= THRESHOLD ? 255 : 0;
-    }
-    ctx.putImageData(img, 0, 0);
-    return mask;
-  }
+  // Legacy "normalize to 0/255" used before feathering existed. Now a no-op
+  // so partial-alpha (feathered) masks are preserved. The THRESHOLD constant
+  // is still used by consumers that ask "is this pixel in?" (alpha >= 128).
+  function normalize(mask) { return mask; }
 
   // Is there any selected pixel?
   function isEmpty(mask) {
@@ -200,6 +192,19 @@ var Selection = (function () {
     return d[3] > 0;
   }
 
+  // Feather: blur the mask alpha by `radius` pixels using the browser's
+  // built-in CSS filter. Non-destructive — returns a new canvas, leaves the
+  // input alone.
+  function feather(mask, radius) {
+    radius = Math.max(0, radius | 0);
+    var out = makeMask(mask.width, mask.height);
+    var ctx = out.getContext('2d');
+    if (radius > 0) ctx.filter = 'blur(' + radius + 'px)';
+    ctx.drawImage(mask, 0, 0);
+    ctx.filter = 'none';
+    return out;
+  }
+
   return {
     makeMask: makeMask,
     cloneMask: cloneMask,
@@ -211,6 +216,7 @@ var Selection = (function () {
     all: all,
     fromMagicWand: fromMagicWand,
     contains: contains,
+    feather: feather,
     THRESHOLD: THRESHOLD
   };
 })();

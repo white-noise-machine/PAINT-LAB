@@ -169,6 +169,32 @@ test('magic wand selects transparent area around content (click on empty)', asyn
   expect(r.contentIn).toBe(false);
 });
 
+test('marching-ants mask follows the floating piece during a Move Pixels drag', async ({ page }) => {
+  await openApp(page);
+  await page.evaluate(() => {
+    const { Doc, App, Selection, Floating } = PaintLab;
+    const c = Doc.makeCanvas(200, 100);
+    c.getContext('2d').fillStyle = '#0a0'; c.getContext('2d').fillRect(0, 0, 200, 100);
+    const L = Doc.newLayer({ name: 'Fill', canvas: c });
+    App.replaceDoc(Doc.newDoc({ width: 200, height: 100, layers: [L] }), { force: true, markSaved: true });
+    App.commitSelection(Selection.rect(200, 100, 10, 10, 40, 40));
+    const doc = App.getDoc();
+    const r = Floating.lift(doc, doc.layers[0], doc.selection);
+    App.setDocLive(Doc.replaceLayer(doc, doc.layers[0].id, { canvas: r.newLayerCanvas }));
+    App.floating = r.floating;
+    App.floating.x = 90; App.floating.y = 30; // moved to (90,30) from origin (10,10)
+  });
+  // Shifted mask the render path builds
+  const bbox = await page.evaluate(() => {
+    const { App, Selection } = PaintLab;
+    const mask = App.live.selection;
+    const f = App.floating;
+    const shifted = App._getShiftedMask(mask, f.x - f.originBBox.x, f.y - f.originBBox.y);
+    return Selection.bbox(shifted);
+  });
+  expect(bbox).toEqual({ x: 90, y: 30, w: 40, h: 40 });
+});
+
 test('Move Pixels: a second move does NOT pick up pixels underneath', async ({ page }) => {
   await openApp(page);
   // Base: a background layer "Below" with solid blue; an active layer "Top"

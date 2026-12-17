@@ -21,7 +21,11 @@ var Tools = (function () {
     selMode: 'replace', // 'replace' | 'add' | 'subtract'
     // move-pixels drag
     movingFloat: false, movePreDoc: null, moveStartSx: 0, moveStartSy: 0,
-    moveStartFx: 0, moveStartFy: 0, moveAltCopy: false
+    moveStartFx: 0, moveStartFy: 0, moveAltCopy: false,
+    // eraser stroke
+    erasing: false,
+    // brush preview position (for Erase tool)
+    brushX: null, brushY: null
   };
   var DRAG_PX = 4;
   var app = null;
@@ -40,6 +44,9 @@ var Tools = (function () {
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('keydown', _ctrlCursorOn);
+    window.addEventListener('keyup', _ctrlCursorOff);
+    window.addEventListener('blur', _ctrlCursorOff);
 
     vp.addEventListener('wheel', onWheel, { passive: false });
     initPan(vp);
@@ -53,16 +60,33 @@ var Tools = (function () {
 
   function setTool(name) {
     if (!name) return;
-    // If we're in resize mode and switching tool, commit resize first
     if (app.transform) app.commitTransform();
     cur.tool = name;
     document.querySelectorAll('[data-tool]').forEach(function (b) {
       b.classList.toggle('active', b.dataset.tool === name);
     });
-    // Cursor hint
-    app.stageEl.classList.remove('pick', 'cross');
-    if (name === 'pick') app.stageEl.classList.add('pick');
-    else app.stageEl.classList.add('cross');
+    _applyCursor();
+  }
+
+  function _applyCursor() {
+    var s = app.stageEl;
+    s.classList.remove('cur-pick', 'cur-cross', 'cur-wand', 'cur-move', 'cur-ctrl', 'cur-erase');
+    switch (cur.tool) {
+      case 'pick': s.classList.add('cur-pick'); break;
+      case 'rect': s.classList.add('cur-cross'); break;
+      case 'wand': s.classList.add('cur-wand'); break;
+      case 'move': s.classList.add('cur-move'); break;
+      case 'erase': s.classList.add('cur-erase'); break;
+    }
+  }
+  function _ctrlCursorOn(ev) {
+    if (ev.key !== 'Control') return;
+    if (cur.tool === 'pick') return;  // Pick already picks without Ctrl
+    app.stageEl.classList.add('cur-ctrl');
+  }
+  function _ctrlCursorOff(ev) {
+    if (ev && ev.key && ev.key !== 'Control') return;
+    app.stageEl.classList.remove('cur-ctrl');
   }
 
   // ---------- coordinates ----------
@@ -96,6 +120,16 @@ var Tools = (function () {
       moveFloatingDrag(p);
       return;
     }
+    if (cur.erasing) {
+      Eraser.move(app.eraser, p.x, p.y);
+      cur.brushX = p.x; cur.brushY = p.y;
+      app.requestRender();
+      return;
+    }
+    if (cur.tool === 'erase') {
+      cur.brushX = p.x; cur.brushY = p.y;
+      app.requestRender();
+    }
 
     // Hover: layer under cursor (status bar always updates)
     var doc = app.getDoc();
@@ -128,6 +162,7 @@ var Tools = (function () {
     if (cur.tool === 'rect') { rectSelectDown(ev, p); return; }
     if (cur.tool === 'wand') { wandDown(ev, p); return; }
     if (cur.tool === 'move') { movePixelsDown(ev, p); return; }
+    if (cur.tool === 'erase') { eraseDown(ev, p); return; }
   }
 
   function onUp(ev) {
@@ -159,6 +194,25 @@ var Tools = (function () {
       app.commitFloatingMove();
       return;
     }
+    if (cur.erasing) {
+      cur.erasing = false;
+      Eraser.commit(app);
+      return;
+    }
+  }
+
+  // ---------- Eraser ----------
+  function eraseDown(ev, p) {
+    var size = parseInt(document.getElementById('erase-size').value, 10) || 20;
+    var hardness = (parseInt(document.getElementById('erase-hardness').value, 10) || 100) / 100;
+    var opacity = (parseInt(document.getElementById('erase-opacity').value, 10) || 100) / 100;
+    var state = Eraser.begin(app, Math.max(1, Math.floor(size / 2)), hardness, opacity);
+    if (!state) return;
+    cur.erasing = true;
+    Eraser.move(state, p.x, p.y);
+    cur.brushX = p.x; cur.brushY = p.y;
+    app.requestRender();
+    ev.preventDefault();
   }
 
   // ---------- Pick/Move tool ----------
@@ -307,9 +361,11 @@ var Tools = (function () {
   // ---------- keyboard ----------
   function onKeyDown(ev) {
     var t = ev.target;
-    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' ||
-              t.isContentEditable)) return;
+    var inInput = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' ||
+                        t.isContentEditable);
 
+    // Ctrl/Meta combinations ALWAYS go to the app, even when a tool-options
+    // input has focus. Otherwise typing in Size/Opacity would eat Ctrl+Z.
     if (ev.ctrlKey || ev.metaKey) {
       if (ev.key === 'z' || ev.key === 'Z') {
         if (ev.shiftKey) app.redo(); else app.undo();
@@ -341,6 +397,10 @@ var Tools = (function () {
       return;
     }
 
+    // Non-Ctrl key presses are suppressed while a form input has focus so the
+    // user can type into Size / Opacity / etc. without triggering tool shortcuts.
+    if (inInput) return;
+
     if (ev.key === ' ') { app.spaceDown = true; app.stageEl.classList.add('panning'); ev.preventDefault(); return; }
     if (ev.key === 'Escape') {
       if (app.transform) { app.cancelTransform(); ev.preventDefault(); return; }
@@ -360,7 +420,17 @@ var Tools = (function () {
     if (ev.key === 's' || ev.key === 'S') { setTool('rect'); return; }
     if (ev.key === 'w' || ev.key === 'W') { setTool('wand'); return; }
     if (ev.key === 'm' || ev.key === 'M') { setTool('move'); return; }
+    if (ev.key === 'e' || ev.key === 'E') { setTool('erase'); return; }
     if (ev.key === 't' || ev.key === 'T') { app.beginTransformFromSelection(); return; }
+    if (cur.tool === 'erase' && (ev.key === '[' || ev.key === ']')) {
+      var inp = document.getElementById('erase-size');
+      var v = parseInt(inp.value, 10) || 20;
+      v = Math.max(1, Math.min(500, v + (ev.key === ']' ? 2 : -2)));
+      inp.value = v;
+      app.requestRender();
+      ev.preventDefault();
+      return;
+    }
 
     var dx = 0, dy = 0;
     if (ev.key === 'ArrowLeft') dx = -1;

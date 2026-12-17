@@ -23,7 +23,8 @@
     _selOffsetX: 0, _selOffsetY: 0, // marching-ants follow during move
     _antsOffset: 0,
     _antsTimer: null,
-    _internalClipboard: null // { canvas, x, y }
+    _internalClipboard: null, // { canvas, x, y }
+    eraser: null
   };
 
   // ---------- getters/setters ----------
@@ -75,14 +76,10 @@
     App.requestRender();
   };
 
-  App.setHoverLayer = function (layer, sx, sy, fromPanel) {
+  App.setHoverLayer = function (layer /*, sx, sy, fromPanel */) {
     App.hoverLayerId = layer ? layer.id : null;
     UI.setStatusHover(layer ? layer.name : null);
-    if (layer && !fromPanel) {
-      UI.setHoverLabel(layer.name, sx, sy, App.viewportEl);
-    } else {
-      UI.setHoverLabel(null);
-    }
+    UI.setHoverLabel(null);
     // Highlight in panel
     document.querySelectorAll('.layer-row').forEach(function (row) {
       row.classList.toggle('hover', layer && row.dataset.id === layer.id);
@@ -111,8 +108,45 @@
   };
   App._renderNow = function () {
     if (!App.live) return;
-    Render.composite(App.live, App.composite, App.floating);
+    // Erase preview: recomposite with a modified active-layer canvas that has
+    // the in-progress stroke knocked out. Only affects the active layer, so
+    // layers below show through where its pixels were erased — same semantics
+    // as the committed stroke.
+    if (App.eraser) {
+      var activeId = App.eraser.layerId;
+      var strokeMask = App.eraser.strokeMask;
+      if (App.live.selection) {
+        var tmp = document.createElement('canvas');
+        tmp.width = strokeMask.width; tmp.height = strokeMask.height;
+        var tctx = tmp.getContext('2d');
+        tctx.drawImage(strokeMask, 0, 0);
+        tctx.globalCompositeOperation = 'destination-in';
+        tctx.drawImage(App.live.selection, 0, 0);
+        strokeMask = tmp;
+      }
+      var previewLayers = App.live.layers.map(function (L) {
+        if (L.id !== activeId) return L;
+        var patched = Doc.cloneCanvas(L.canvas);
+        var pctx = patched.getContext('2d');
+        pctx.globalCompositeOperation = 'destination-out';
+        pctx.drawImage(strokeMask, -L.x, -L.y);
+        pctx.globalCompositeOperation = 'source-over';
+        return Object.freeze(Object.assign({}, L, { canvas: patched }));
+      });
+      var previewDoc = Doc.newDoc({
+        width: App.live.width, height: App.live.height,
+        layers: previewLayers, activeId: App.live.activeId, selection: App.live.selection
+      });
+      Render.composite(previewDoc, App.composite, App.floating);
+    } else {
+      Render.composite(App.live, App.composite, App.floating);
+    }
     Render.drawStage(App.stageEl, App.composite, App.viewport, App.viewportEl);
+    // Brush preview circle (erase tool)
+    if (App._toolsApi && App._toolsApi.state.tool === 'erase' &&
+        App._toolsApi.state.brushX != null) {
+      _drawBrushPreview();
+    }
     App._updateHoverOverlay();
     // Selection outline
     var mask = App.live.selection;
@@ -121,13 +155,15 @@
       var r = App.liveSelectionRect;
       var tmp = Selection.rect(App.live.width, App.live.height, r.x, r.y, r.w, r.h);
       Render.drawSelectionOutline(App.stageEl, tmp, App.viewport, App._antsOffset);
-    } else if (App.floating) {
-      // During a move/transform, draw ants at the floating piece's current
-      // position, not the original mask position.
+    } else if (App.floating && mask) {
+      // During a move/transform, shift the original selection mask by the
+      // floating piece's displacement so the ants preserve the exact shape
+      // (including holes) at its new position.
       var f = App.floating;
-      var fmask = Selection.rect(App.live.width, App.live.height,
-        f.x, f.y, f.canvas.width, f.canvas.height);
-      Render.drawSelectionOutline(App.stageEl, fmask, App.viewport, App._antsOffset);
+      var dx = f.x - f.originBBox.x;
+      var dy = f.y - f.originBBox.y;
+      var shifted = App._getShiftedMask(mask, dx, dy);
+      Render.drawSelectionOutline(App.stageEl, shifted, App.viewport, App._antsOffset);
     } else if (mask) {
       Render.drawSelectionOutline(App.stageEl, mask, App.viewport, App._antsOffset);
     }
@@ -137,9 +173,26 @@
     App._updateSelectionInfo();
   };
 
+  // Cache: last (mask, dx, dy) → shifted canvas. Avoids rebuilding on every
+  // marching-ants tick while the drag is held still.
+  App._shiftedCache = { mask: null, dx: 0, dy: 0, out: null };
+  App._getShiftedMask = function (mask, dx, dy) {
+    var c = App._shiftedCache;
+    if (c.mask === mask && c.dx === dx && c.dy === dy && c.out) return c.out;
+    var out = Selection.makeMask(mask.width, mask.height);
+    out.getContext('2d').drawImage(mask, dx, dy);
+    App._shiftedCache = { mask: mask, dx: dx, dy: dy, out: out };
+    return out;
+  };
+
   App._updateSelectionInfo = function () {
     var el = document.getElementById('selection-info');
     if (!el) return;
+    var hasSel = !!(App.live && App.live.selection && !Selection.isEmpty(App.live.selection));
+    var inv = document.getElementById('btn-invert');
+    var ds = document.getElementById('btn-deselect');
+    if (inv) inv.disabled = !hasSel && !App.live;  // invert always works (none → all); disable only when no doc
+    if (ds) ds.disabled = !hasSel;
     if (App.transform) {
       var t = App.transform;
       el.textContent = 'Resize ' + t.w + '×' + t.h + ' (Enter commit, Esc cancel)';
@@ -186,29 +239,42 @@
     App.commit(newDoc);
   };
 
+  // Hover overlays removed — layer under cursor is identified via the status
+  // bar and right-click menu. The click flash remains to confirm which layer
+  // became active.
   App._updateHoverOverlay = function () {
     var overlay = document.getElementById('flash-overlay');
+    if (!overlay) return;
     var doc = App.live;
-    if (!doc) { overlay.style.display = 'none'; return; }
-    var id = App.hoverLayerId;
-    if (!id) {
-      // maybe active flashing
-      if (App.flashUntil > performance.now() && doc.activeId) {
-        var L = Doc.findLayer(doc, doc.activeId);
-        if (L) {
-          var b = HitTest.visibleBBox(L);
-          if (b) { _drawOverlay(overlay, b); return; }
-        }
+    if (doc && doc.activeId && App.flashUntil > performance.now()) {
+      var L = Doc.findLayer(doc, doc.activeId);
+      if (L) {
+        var b = HitTest.visibleBBox(L);
+        if (b) { _drawOverlay(overlay, b); return; }
       }
-      overlay.style.display = 'none';
-      return;
     }
-    var L2 = Doc.findLayer(doc, id);
-    if (!L2) { overlay.style.display = 'none'; return; }
-    var bb = HitTest.visibleBBox(L2);
-    if (!bb) { overlay.style.display = 'none'; return; }
-    _drawOverlay(overlay, bb);
+    overlay.style.display = 'none';
   };
+  function _drawBrushPreview() {
+    var bx = App._toolsApi.state.brushX, by = App._toolsApi.state.brushY;
+    var sizeEl = document.getElementById('erase-size');
+    var size = sizeEl ? (parseInt(sizeEl.value, 10) || 20) : 20;
+    var r = size / 2;
+    var p = App.viewport.docToScreen(bx, by);
+    var ctx = App.stageEl.getContext('2d');
+    var dpr = window.devicePixelRatio || 1;
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = '#fff';
+    ctx.beginPath(); ctx.arc(p.x, p.y, r * App.viewport.zoom, 0, Math.PI * 2); ctx.stroke();
+    ctx.strokeStyle = '#000';
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.arc(p.x, p.y, r * App.viewport.zoom, 0, Math.PI * 2); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
   function _drawOverlay(el, bb) {
     var p1 = App.viewport.docToScreen(bb.x, bb.y);
     el.style.display = 'block';
@@ -511,6 +577,15 @@
       }
     });
 
+    // Live labels for erase sliders
+    ['erase-hardness', 'erase-opacity'].forEach(function (id) {
+      var inp = document.getElementById(id);
+      var lbl = document.getElementById(id + '-val');
+      if (inp && lbl) {
+        inp.addEventListener('input', function () { lbl.textContent = inp.value; });
+      }
+    });
+
     function _updateToolOptions() {
       var cur = App._toolsApi && App._toolsApi.state.tool;
       document.querySelectorAll('#tool-options .opt-group').forEach(function (g) {
@@ -583,6 +658,20 @@
       case 'layer-merge': App.mergeDown(); break;
       case 'transform': App.beginTransformFromSelection(); break;
       case 'crop': App.cropToSelection(); break;
+      case 'invert': {
+        var d = App.getDoc();
+        App.commitSelection(Selection.invert(d.selection, d.width, d.height));
+        break;
+      }
+      case 'deselect': App.commitSelection(null); break;
+      case 'feather': {
+        var doc = App.getDoc();
+        if (!doc.selection) break;
+        var r = parseInt(document.getElementById('feather-radius').value, 10) || 0;
+        if (r <= 0) break;
+        App.commitSelection(Selection.feather(doc.selection, r));
+        break;
+      }
     }
   }
 
@@ -886,7 +975,8 @@
     window.PaintLab = {
       App: App, Doc: Doc, Render: Render, HitTest: HitTest,
       FileIO: FileIO, UI: UI, LayersPanel: LayersPanel, Tools: Tools,
-      Selection: Selection, Floating: Floating, Resize: Resize
+      Selection: Selection, Floating: Floating, Resize: Resize,
+      Eraser: Eraser
     };
   }
 

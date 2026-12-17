@@ -95,30 +95,96 @@ var Render = (function () {
     ctx.restore();
   }
 
-  // Marching ants outline for a selection mask. Drawn directly on the stage
-  // canvas AFTER drawStage, in screen space. Only the bbox is stroked — for
-  // non-rect masks (wand) this is an approximation of the selection shape.
-  // Proper contour tracing is a Stage 3 polish item.
+  // Marching-ants selection outline. Traces every boundary edge of the mask
+  // (mask→non-mask transition) in both axes and strokes each as a dashed
+  // segment. This correctly outlines holes inside the selection, not just
+  // the bounding box.
+  //
+  // Edges are cached per mask canvas. Each segment is a doc-space line
+  // (x1,y1)->(x2,y2) along a pixel boundary — horizontal (y1==y2) or vertical
+  // (x1==x2). We batch them into one stroke per color pass.
   function drawSelectionOutline(stageCanvas, mask, viewport, dashOffset) {
     if (!mask) return;
     var bb = Selection.bbox(mask);
     if (!bb) return;
+    var segs = _getEdgeSegments(mask);
+    if (!segs.length) return;
+
     var ctx = stageCanvas.getContext('2d');
     var dpr = window.devicePixelRatio || 1;
     ctx.save();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    var p1 = viewport.docToScreen(bb.x, bb.y);
-    var p2 = viewport.docToScreen(bb.x + bb.w, bb.y + bb.h);
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = '#fff';
+    ctx.translate(viewport.tx, viewport.ty);
+    ctx.scale(viewport.zoom, viewport.zoom);
+
+    // Build path once; stroke twice (white under, black dashed over).
+    ctx.beginPath();
+    for (var i = 0; i < segs.length; i += 4) {
+      ctx.moveTo(segs[i], segs[i + 1]);
+      ctx.lineTo(segs[i + 2], segs[i + 3]);
+    }
+
+    // Use a lineWidth in screen-pixel terms by dividing by zoom.
+    var lw = 1 / viewport.zoom;
+    ctx.lineWidth = lw;
     ctx.setLineDash([]);
-    ctx.strokeRect(p1.x + 0.5, p1.y + 0.5, p2.x - p1.x, p2.y - p1.y);
+    ctx.strokeStyle = '#fff';
+    ctx.stroke();
+
     ctx.strokeStyle = '#000';
-    ctx.setLineDash([4, 4]);
-    ctx.lineDashOffset = -(dashOffset || 0);
-    ctx.strokeRect(p1.x + 0.5, p1.y + 0.5, p2.x - p1.x, p2.y - p1.y);
+    ctx.setLineDash([4 / viewport.zoom, 4 / viewport.zoom]);
+    ctx.lineDashOffset = -(dashOffset || 0) / viewport.zoom;
+    ctx.stroke();
+
     ctx.setLineDash([]);
     ctx.restore();
+  }
+
+  var edgeSegCache = new WeakMap();
+  function _getEdgeSegments(mask) {
+    var cached = edgeSegCache.get(mask);
+    if (cached) return cached;
+    var w = mask.width, h = mask.height;
+    var d = mask.getContext('2d').getImageData(0, 0, w, h).data;
+    var segs = [];
+    // Horizontal edges: between row y-1 and row y, for y in 0..h.
+    // Edge exists at column x if sampling(x, y-1) != sampling(x, y).
+    // sampling(x, -1) and sampling(x, h) are treated as "outside" = 0.
+    for (var y = 0; y <= h; y++) {
+      var x = 0;
+      while (x < w) {
+        var above = (y > 0) ? d[((y - 1) * w + x) * 4 + 3] > 0 : false;
+        var below = (y < h) ? d[(y * w + x) * 4 + 3] > 0 : false;
+        if (above === below) { x++; continue; }
+        var runStart = x;
+        while (x < w) {
+          var a = (y > 0) ? d[((y - 1) * w + x) * 4 + 3] > 0 : false;
+          var b = (y < h) ? d[(y * w + x) * 4 + 3] > 0 : false;
+          if (a === b) break;
+          x++;
+        }
+        segs.push(runStart, y, x, y);
+      }
+    }
+    // Vertical edges: between column x-1 and x, for x in 0..w.
+    for (var xv = 0; xv <= w; xv++) {
+      var yv = 0;
+      while (yv < h) {
+        var left = (xv > 0) ? d[(yv * w + (xv - 1)) * 4 + 3] > 0 : false;
+        var right = (xv < w) ? d[(yv * w + xv) * 4 + 3] > 0 : false;
+        if (left === right) { yv++; continue; }
+        var runStart2 = yv;
+        while (yv < h) {
+          var l = (xv > 0) ? d[(yv * w + (xv - 1)) * 4 + 3] > 0 : false;
+          var r = (xv < w) ? d[(yv * w + xv) * 4 + 3] > 0 : false;
+          if (l === r) break;
+          yv++;
+        }
+        segs.push(xv, runStart2, xv, yv);
+      }
+    }
+    edgeSegCache.set(mask, segs);
+    return segs;
   }
 
   // Draw an 8-handle resize bbox in screen space.
