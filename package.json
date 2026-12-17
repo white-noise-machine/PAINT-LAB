@@ -1,0 +1,14 @@
+{
+  "name": "paint-lab-tests",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Dev-only Playwright tests. Nothing here is loaded by the browser.",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "playwright test --headed",
+    "serve": "node tests/serve.js"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.48.0"
+  }
+}

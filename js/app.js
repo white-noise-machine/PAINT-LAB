@@ -1,0 +1,898 @@
+/* app.js — bootstrap, current doc ref, history, orchestration */
+'use strict';
+
+(function () {
+
+  var App = {
+    history: new Doc.History(),
+    live: null,            // current doc (may be in-flight during drag, not committed)
+    viewport: new Render.Viewport(),
+    composite: document.createElement('canvas'),
+    stageEl: document.getElementById('stage'),
+    viewportEl: document.getElementById('viewport'),
+    hoverLayerId: null,
+    flashUntil: 0,
+    spaceDown: false,
+    savedMark: null,       // doc identity we consider "saved" (null = never)
+    _sampleUntouched: true,
+    _renderQueued: false,
+    // Stage 2:
+    floating: null,        // see floating.js
+    transform: null,       // see resize.js
+    liveSelectionRect: null, // {x,y,w,h} during an active rect drag
+    _selOffsetX: 0, _selOffsetY: 0, // marching-ants follow during move
+    _antsOffset: 0,
+    _antsTimer: null,
+    _internalClipboard: null // { canvas, x, y }
+  };
+
+  // ---------- getters/setters ----------
+  App.getDoc = function () { return App.live; };
+  App.setDocLive = function (doc) {
+    App.live = doc;
+    UI.setStatusDoc(doc);
+    UI.setZoomLabel(App.viewport.zoom);
+  };
+
+  // Commit: push NEW doc into history as a new step.
+  App.commit = function (newDoc) {
+    App._sampleUntouched = false;
+    App.history.push(newDoc);
+    App.setDocLive(newDoc);
+    LayersPanel.render(App);
+    App.requestRender();
+  };
+
+  // For drag: history.top was pre-drag; the live doc is post-drag. On mouseup
+  // we want pre-drag in past (to undo back to), then post-drag committed.
+  App.commitDragResult = function (preDragDoc) {
+    // past currently ends with preDragDoc already (or a state that led to it).
+    // We just push the live doc.
+    App.commit(App.live);
+  };
+
+  App.setActive = function (id) {
+    if (!id) return;
+    // Not an undo step. Patch top-of-history in place.
+    var doc = App.history.current();
+    if (doc.activeId === id) {
+      App.setDocLive(doc);
+      LayersPanel.render(App);
+      LayersPanel.scrollActiveIntoView();
+      App._flashActive();
+      return;
+    }
+    var patched = Doc.newDoc({
+      width: doc.width, height: doc.height,
+      layers: doc.layers.slice(),
+      activeId: id, selection: doc.selection
+    });
+    App.history.past[App.history.past.length - 1] = patched;
+    App.setDocLive(patched);
+    LayersPanel.render(App);
+    LayersPanel.scrollActiveIntoView();
+    App._flashActive();
+    App.requestRender();
+  };
+
+  App.setHoverLayer = function (layer, sx, sy, fromPanel) {
+    App.hoverLayerId = layer ? layer.id : null;
+    UI.setStatusHover(layer ? layer.name : null);
+    if (layer && !fromPanel) {
+      UI.setHoverLabel(layer.name, sx, sy, App.viewportEl);
+    } else {
+      UI.setHoverLabel(null);
+    }
+    // Highlight in panel
+    document.querySelectorAll('.layer-row').forEach(function (row) {
+      row.classList.toggle('hover', layer && row.dataset.id === layer.id);
+    });
+    App.requestRender();
+  };
+
+  App.setStatusPos = function (x, y) {
+    var doc = App.getDoc();
+    if (!doc) return;
+    if (x < 0 || y < 0 || x >= doc.width || y >= doc.height) {
+      document.getElementById('status-pos').textContent = '';
+    } else {
+      UI.setStatusPos(x, y);
+    }
+  };
+
+  // ---------- rendering ----------
+  App.requestRender = function () {
+    if (App._renderQueued) return;
+    App._renderQueued = true;
+    requestAnimationFrame(function () {
+      App._renderQueued = false;
+      App._renderNow();
+    });
+  };
+  App._renderNow = function () {
+    if (!App.live) return;
+    Render.composite(App.live, App.composite, App.floating);
+    Render.drawStage(App.stageEl, App.composite, App.viewport, App.viewportEl);
+    App._updateHoverOverlay();
+    // Selection outline
+    var mask = App.live.selection;
+    if (App.liveSelectionRect) {
+      // show the in-progress drag rect instead of the committed one
+      var r = App.liveSelectionRect;
+      var tmp = Selection.rect(App.live.width, App.live.height, r.x, r.y, r.w, r.h);
+      Render.drawSelectionOutline(App.stageEl, tmp, App.viewport, App._antsOffset);
+    } else if (App.floating) {
+      // During a move/transform, draw ants at the floating piece's current
+      // position, not the original mask position.
+      var f = App.floating;
+      var fmask = Selection.rect(App.live.width, App.live.height,
+        f.x, f.y, f.canvas.width, f.canvas.height);
+      Render.drawSelectionOutline(App.stageEl, fmask, App.viewport, App._antsOffset);
+    } else if (mask) {
+      Render.drawSelectionOutline(App.stageEl, mask, App.viewport, App._antsOffset);
+    }
+    // Resize handles
+    if (App.transform) Resize.draw(App, App.stageEl);
+    // Selection info readout
+    App._updateSelectionInfo();
+  };
+
+  App._updateSelectionInfo = function () {
+    var el = document.getElementById('selection-info');
+    if (!el) return;
+    if (App.transform) {
+      var t = App.transform;
+      el.textContent = 'Resize ' + t.w + '×' + t.h + ' (Enter commit, Esc cancel)';
+      return;
+    }
+    if (App.floating) {
+      el.textContent = 'Floating at ' + App.floating.x + ',' + App.floating.y;
+      return;
+    }
+    var m = App.live && App.live.selection;
+    if (!m) { el.textContent = ''; return; }
+    var bb = Selection.bbox(m);
+    if (!bb) { el.textContent = ''; return; }
+    el.textContent = 'Sel ' + bb.w + '×' + bb.h + ' @ ' + bb.x + ',' + bb.y;
+  };
+
+  // Marching-ants timer
+  function _startAnts() {
+    if (App._antsTimer) return;
+    App._antsTimer = setInterval(function () {
+      if (!App.live || !App.live.selection && !App.liveSelectionRect) return;
+      App._antsOffset = (App._antsOffset + 1) % 8;
+      App.requestRender();
+    }, 80);
+  }
+  _startAnts();
+
+  App.setLiveSelectionRect = function (r) {
+    App.liveSelectionRect = r;
+  };
+  App.setLiveSelectionOffset = function (dx, dy) {
+    App._selOffsetX = dx; App._selOffsetY = dy;
+  };
+
+  // Commit a new selection mask (an undo step).
+  App.commitSelection = function (mask) {
+    var doc = App.getDoc();
+    var newDoc = Doc.newDoc({
+      width: doc.width, height: doc.height,
+      layers: doc.layers.slice(),
+      activeId: doc.activeId,
+      selection: mask
+    });
+    App.commit(newDoc);
+  };
+
+  App._updateHoverOverlay = function () {
+    var overlay = document.getElementById('flash-overlay');
+    var doc = App.live;
+    if (!doc) { overlay.style.display = 'none'; return; }
+    var id = App.hoverLayerId;
+    if (!id) {
+      // maybe active flashing
+      if (App.flashUntil > performance.now() && doc.activeId) {
+        var L = Doc.findLayer(doc, doc.activeId);
+        if (L) {
+          var b = HitTest.visibleBBox(L);
+          if (b) { _drawOverlay(overlay, b); return; }
+        }
+      }
+      overlay.style.display = 'none';
+      return;
+    }
+    var L2 = Doc.findLayer(doc, id);
+    if (!L2) { overlay.style.display = 'none'; return; }
+    var bb = HitTest.visibleBBox(L2);
+    if (!bb) { overlay.style.display = 'none'; return; }
+    _drawOverlay(overlay, bb);
+  };
+  function _drawOverlay(el, bb) {
+    var p1 = App.viewport.docToScreen(bb.x, bb.y);
+    el.style.display = 'block';
+    el.style.left = p1.x + 'px';
+    el.style.top = p1.y + 'px';
+    el.style.width = (bb.w * App.viewport.zoom) + 'px';
+    el.style.height = (bb.h * App.viewport.zoom) + 'px';
+  }
+
+  App._flashActive = function () {
+    App.flashUntil = performance.now() + 350;
+    var overlay = document.getElementById('flash-overlay');
+    overlay.classList.remove('flash');
+    // reflow to restart animation
+    void overlay.offsetWidth;
+    overlay.classList.add('flash');
+    App.requestRender();
+    setTimeout(function () { App.requestRender(); }, 360);
+  };
+
+  // ---------- history ----------
+  App.undo = function () {
+    var d = App.history.undo();
+    if (d) { App.setDocLive(d); LayersPanel.render(App); App.requestRender(); }
+  };
+  App.redo = function () {
+    var d = App.history.redo();
+    if (d) { App.setDocLive(d); LayersPanel.render(App); App.requestRender(); }
+  };
+
+  // ---------- layer ops ----------
+  App.nudgeActive = function (dx, dy) {
+    var doc = App.getDoc();
+    var L = Doc.findLayer(doc, doc.activeId);
+    if (!L || L.locked) return;
+    var newDoc = Doc.replaceLayer(doc, L.id, { x: L.x + dx, y: L.y + dy });
+    App.commit(newDoc);
+  };
+
+  App.reorderLayer = function (srcId, targetId, where) {
+    var doc = App.getDoc();
+    var layers = doc.layers.slice();
+    var si = Doc.layerIndex(doc, srcId);
+    var ti = Doc.layerIndex(doc, targetId);
+    if (si < 0 || ti < 0 || si === ti) return;
+    var src = layers.splice(si, 1)[0];
+    ti = Doc.layerIndex({ layers: layers }, targetId);
+    // panel displays top-first, so "above" means higher z = higher index
+    var insertAt = (where === 'above') ? ti + 1 : ti;
+    layers.splice(insertAt, 0, src);
+    App.commit(Doc.newDoc({
+      width: doc.width, height: doc.height,
+      layers: layers, activeId: doc.activeId, selection: doc.selection
+    }));
+  };
+
+  App.addLayer = function () {
+    var doc = App.getDoc();
+    var c = Doc.makeCanvas(doc.width, doc.height);
+    var L = Doc.newLayer({ name: 'Layer ' + (doc.layers.length + 1), canvas: c });
+    var layers = doc.layers.slice(); layers.push(L);
+    App.commit(Doc.newDoc({
+      width: doc.width, height: doc.height,
+      layers: layers, activeId: L.id, selection: doc.selection
+    }));
+  };
+  App.duplicateLayer = function () {
+    var doc = App.getDoc();
+    var L = Doc.findLayer(doc, doc.activeId);
+    if (!L) return;
+    var dup = Doc.newLayer({
+      name: L.name + ' copy',
+      canvas: Doc.cloneCanvas(L.canvas),
+      x: L.x, y: L.y, opacity: L.opacity, visible: L.visible, blend: L.blend
+    });
+    var idx = Doc.layerIndex(doc, L.id);
+    var layers = doc.layers.slice();
+    layers.splice(idx + 1, 0, dup);
+    App.commit(Doc.newDoc({
+      width: doc.width, height: doc.height,
+      layers: layers, activeId: dup.id, selection: doc.selection
+    }));
+  };
+  App.deleteLayer = function () {
+    var doc = App.getDoc();
+    if (doc.layers.length <= 1) return;
+    var idx = Doc.layerIndex(doc, doc.activeId);
+    if (idx < 0) return;
+    var layers = doc.layers.slice();
+    layers.splice(idx, 1);
+    var newActive = (layers[idx] || layers[idx - 1] || layers[0]).id;
+    App.commit(Doc.newDoc({
+      width: doc.width, height: doc.height,
+      layers: layers, activeId: newActive, selection: doc.selection
+    }));
+  };
+  App.mergeDown = function () {
+    var doc = App.getDoc();
+    var idx = Doc.layerIndex(doc, doc.activeId);
+    if (idx <= 0) return;
+    var top = doc.layers[idx];
+    var bot = doc.layers[idx - 1];
+    // Compose top onto a copy of bot. Result layer shares bot's offset but
+    // expands canvas if needed.
+    // Simplest, correct approach: build result canvas at the union bbox.
+    var bx1 = bot.x, by1 = bot.y, bx2 = bot.x + bot.canvas.width, by2 = bot.y + bot.canvas.height;
+    var tx1 = top.x, ty1 = top.y, tx2 = top.x + top.canvas.width, ty2 = top.y + top.canvas.height;
+    var ux1 = Math.min(bx1, tx1), uy1 = Math.min(by1, ty1);
+    var ux2 = Math.max(bx2, tx2), uy2 = Math.max(by2, ty2);
+    var merged = Doc.makeCanvas(ux2 - ux1, uy2 - uy1);
+    var ctx = merged.getContext('2d');
+    ctx.globalAlpha = bot.opacity;
+    ctx.globalCompositeOperation = bot.blend || 'source-over';
+    ctx.drawImage(bot.canvas, bot.x - ux1, bot.y - uy1);
+    ctx.globalAlpha = top.opacity;
+    ctx.globalCompositeOperation = top.blend || 'source-over';
+    ctx.drawImage(top.canvas, top.x - ux1, top.y - uy1);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    var newL = Doc.newLayer({
+      name: bot.name, canvas: merged, x: ux1, y: uy1,
+      visible: bot.visible, locked: bot.locked, opacity: 1, blend: 'source-over'
+    });
+    var layers = doc.layers.slice();
+    layers.splice(idx - 1, 2, newL);
+    App.commit(Doc.newDoc({
+      width: doc.width, height: doc.height,
+      layers: layers, activeId: newL.id, selection: doc.selection
+    }));
+  };
+
+  // ---------- context menu ----------
+  App.openLayerContextMenu = function (sx, sy, layers) {
+    var menu = document.getElementById('context-menu');
+    menu.innerHTML = '';
+    if (!layers.length) {
+      var li = document.createElement('li');
+      li.textContent = '(no layers here)';
+      li.style.color = '#888';
+      menu.appendChild(li);
+    } else {
+      layers.forEach(function (L) {
+        var li = document.createElement('li');
+        var t = document.createElement('div'); t.className = 'thumb';
+        var tc = document.createElement('canvas'); tc.width = 28; tc.height = 20;
+        var ctx = tc.getContext('2d');
+        var r = Math.min(28 / L.canvas.width, 20 / L.canvas.height);
+        var dw = L.canvas.width * r, dh = L.canvas.height * r;
+        ctx.drawImage(L.canvas, (28 - dw) / 2, (20 - dh) / 2, dw, dh);
+        t.appendChild(tc);
+        var nm = document.createElement('div'); nm.textContent = L.name;
+        li.appendChild(t); li.appendChild(nm);
+        li.addEventListener('mouseenter', function () { App.setHoverLayer(L, 0, 0, true); });
+        li.addEventListener('mouseleave', function () { App.setHoverLayer(null, 0, 0); });
+        li.addEventListener('click', function () {
+          App.setActive(L.id);
+          hideMenu();
+        });
+        menu.appendChild(li);
+      });
+    }
+    menu.style.left = sx + 'px';
+    menu.style.top = sy + 'px';
+    menu.classList.remove('hidden');
+    function hideMenu() { menu.classList.add('hidden'); window.removeEventListener('mousedown', outside, true); }
+    function outside(ev) { if (!menu.contains(ev.target)) hideMenu(); }
+    setTimeout(function () { window.addEventListener('mousedown', outside, true); }, 0);
+  };
+
+  // ---------- unsaved changes ----------
+  App.hasUnsavedChanges = function () {
+    if (App._sampleUntouched) return false;
+    return App.history.current() !== App.savedMark;
+  };
+  App.markSaved = function () { App.savedMark = App.history.current(); };
+
+  // ---------- open / paste ----------
+  App.replaceDoc = function (doc, options) {
+    options = options || {};
+    if (App.hasUnsavedChanges() && !options.force) {
+      if (!confirm('Replace current document? Unsaved changes will be lost.')) return false;
+    }
+    App.history = new Doc.History();
+    App.history.push(doc);
+    App.savedMark = options.markSaved ? doc : null;
+    App._sampleUntouched = false;
+    App.setDocLive(doc);
+    LayersPanel.render(App);
+    App._fitView();
+    App.requestRender();
+    return true;
+  };
+
+  App.addLayerFromCanvas = function (canvas, name, x, y) {
+    var doc = App.getDoc();
+    var L = Doc.newLayer({ name: name || 'Pasted', canvas: canvas, x: x || 0, y: y || 0 });
+    var layers = doc.layers.slice(); layers.push(L);
+    App.commit(Doc.newDoc({
+      width: doc.width, height: doc.height,
+      layers: layers, activeId: L.id, selection: doc.selection
+    }));
+  };
+
+  App._fitView = function () {
+    var r = App.viewportEl.getBoundingClientRect();
+    App.viewport.fit(App.getDoc(), r.width, r.height);
+    UI.setZoomLabel(App.viewport.zoom);
+  };
+
+  // ---------- menu wiring ----------
+  function wireMenus() {
+    document.querySelectorAll('[data-cmd]').forEach(function (btn) {
+      var cmd = btn.dataset.cmd;
+      btn.addEventListener('click', function () { runCmd(cmd); });
+    });
+    document.querySelectorAll('[data-tool]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        App._toolsApi.setTool(btn.dataset.tool);
+        _updateToolOptions();
+      });
+    });
+
+    document.getElementById('opacity-slider').addEventListener('input', function () {
+      // live update without committing each step
+      var doc = App.getDoc();
+      var L = Doc.findLayer(doc, doc.activeId);
+      if (!L) return;
+      var v = this.value / 100;
+      var updated = Doc.replaceLayer(doc, L.id, { opacity: v });
+      App.setDocLive(updated);
+      App.requestRender();
+    });
+    var opBaseline = null;
+    document.getElementById('opacity-slider').addEventListener('pointerdown', function () {
+      opBaseline = App.history.current();
+    });
+    document.getElementById('opacity-slider').addEventListener('change', function () {
+      // commit against baseline
+      if (!opBaseline) return;
+      // Replace history top with baseline first if needed, then push live
+      App.history.past[App.history.past.length - 1] = opBaseline;
+      App.commit(App.live);
+      opBaseline = null;
+    });
+
+    document.getElementById('blend-select').addEventListener('change', function () {
+      var doc = App.getDoc();
+      var L = Doc.findLayer(doc, doc.activeId);
+      if (!L) return;
+      App.commit(Doc.replaceLayer(doc, L.id, { blend: this.value }));
+    });
+
+    // drag + drop onto viewport
+    ['dragenter', 'dragover'].forEach(function (ev) {
+      App.viewportEl.addEventListener(ev, function (e) { e.preventDefault(); });
+    });
+    App.viewportEl.addEventListener('drop', function (e) {
+      e.preventDefault();
+      var files = Array.from(e.dataTransfer.files || []);
+      if (!files.length) return;
+      handleFiles(files, /*asNewDoc*/ !App.getDoc());
+    });
+
+    // Paste
+    window.addEventListener('paste', function (e) {
+      var items = e.clipboardData && e.clipboardData.items;
+      if (!items) return;
+      for (var i = 0; i < items.length; i++) {
+        if (items[i].type.indexOf('image/') === 0) {
+          var blob = items[i].getAsFile();
+          FileIO.loadImageFromBlob(blob).then(function (img) {
+            var canvas = FileIO.imageToCanvas(img);
+            if (!App.getDoc()) {
+              App.replaceDoc(Doc.newDoc({
+                width: canvas.width, height: canvas.height,
+                layers: [Doc.newLayer({ name: 'Pasted', canvas: canvas })]
+              }), { force: true });
+              return;
+            }
+            var doc = App.getDoc();
+            if (canvas.width > doc.width || canvas.height > doc.height) {
+              if (confirm('Pasted image is larger than canvas. Expand canvas to fit?')) {
+                var W = Math.max(doc.width, canvas.width);
+                var H = Math.max(doc.height, canvas.height);
+                var newDoc = Doc.newDoc({
+                  width: W, height: H,
+                  layers: doc.layers.concat([Doc.newLayer({ name: 'Pasted', canvas: canvas })]),
+                  activeId: doc.activeId, selection: doc.selection
+                });
+                App.commit(newDoc);
+                App.setActive(newDoc.layers[newDoc.layers.length - 1].id);
+                return;
+              }
+            }
+            App.pasteCanvas(canvas);
+          });
+          e.preventDefault();
+          return;
+        }
+      }
+    });
+
+    function _updateToolOptions() {
+      var cur = App._toolsApi && App._toolsApi.state.tool;
+      document.querySelectorAll('#tool-options .opt-group').forEach(function (g) {
+        var f = g.dataset.for;
+        g.hidden = !(f === 'any' || f === cur);
+      });
+    }
+    App._updateToolOptions = _updateToolOptions;
+
+    // Hidden file input
+    var fi = document.getElementById('file-input');
+    fi.addEventListener('change', function () {
+      var files = Array.from(fi.files || []);
+      fi.value = '';
+      if (!files.length) return;
+      handleFiles(files, /*asNewDoc*/ !App.getDoc() || (files.length === 1));
+    });
+  }
+
+  function handleFiles(files, asNewDoc) {
+    // Rules: dropping on an open doc adds layers. If no doc open, first file
+    // becomes the doc (its image dimensions), rest become added layers.
+    var chain = Promise.resolve();
+    files.forEach(function (file, idx) {
+      chain = chain.then(function () {
+        return FileIO.openFile(file).then(function (r) {
+          if (r.kind === 'doc') {
+            App.replaceDoc(r.doc, { markSaved: true });
+            return;
+          }
+          // image
+          if (!App.getDoc()) {
+            App.replaceDoc(Doc.newDoc({
+              width: r.canvas.width, height: r.canvas.height,
+              layers: [r.layer]
+            }), { force: true });
+          } else {
+            App.addLayerFromCanvas(r.canvas, r.layer.name);
+          }
+        });
+      });
+    });
+    chain.catch(function (err) { alert('Open failed: ' + err.message); });
+  }
+
+  function runCmd(cmd) {
+    switch (cmd) {
+      case 'open': document.getElementById('file-input').click(); break;
+      case 'paste-sample':
+        if (App.hasUnsavedChanges() && !confirm('Replace current document with sample?')) return;
+        App.replaceDoc(buildSampleDoc(), { force: true });
+        App._sampleUntouched = true; break;
+      case 'export-png': FileIO.exportPNG(App.getDoc(), 'image.png'); break;
+      case 'export-jpg': FileIO.exportJPG(App.getDoc(), 'image.jpg'); break;
+      case 'save-ora':
+        FileIO.saveOra(App.getDoc(), 'image.ora').then(function () { App.markSaved(); });
+        break;
+      case 'undo': App.undo(); break;
+      case 'redo': App.redo(); break;
+      case 'zoom-fit': App._fitView(); App.requestRender(); break;
+      case 'zoom-100':
+        var r = App.viewportEl.getBoundingClientRect();
+        App.viewport.setZoom100(App.getDoc(), r.width, r.height);
+        UI.setZoomLabel(App.viewport.zoom);
+        App.requestRender();
+        break;
+      case 'layer-add': App.addLayer(); break;
+      case 'layer-dup': App.duplicateLayer(); break;
+      case 'layer-del': App.deleteLayer(); break;
+      case 'layer-merge': App.mergeDown(); break;
+      case 'transform': App.beginTransformFromSelection(); break;
+      case 'crop': App.cropToSelection(); break;
+    }
+  }
+
+  // ---------- floating / move pixels ----------
+  App.commitFloatingMove = function () {
+    if (!App.floating) return;
+    var preDoc = App.live;  // live has knocked-out source layer already
+    // Stamp floating onto its source layer
+    var doc = App.live;
+    var L = Doc.findLayer(doc, App.floating.layerId);
+    if (!L) { App.floating = null; App.requestRender(); return; }
+    var merged = Doc.cloneCanvas(L.canvas);
+    merged.getContext('2d').drawImage(App.floating.canvas,
+      App.floating.x - L.x, App.floating.y - L.y);
+    // Also shift the selection mask to the floating piece's new position
+    var newMask = null;
+    if (doc.selection) {
+      var dxSel = App.floating.x - App.floating.originBBox.x;
+      var dySel = App.floating.y - App.floating.originBBox.y;
+      if (dxSel || dySel) {
+        newMask = Selection.makeMask(doc.width, doc.height);
+        newMask.getContext('2d').drawImage(doc.selection, dxSel, dySel);
+      } else {
+        newMask = doc.selection;
+      }
+    }
+    App.floating = null;
+    App._selOffsetX = 0; App._selOffsetY = 0;
+    var afterStamp = Doc.replaceLayer(doc, L.id, { canvas: merged });
+    App.commit(Doc.newDoc({
+      width: afterStamp.width, height: afterStamp.height,
+      layers: afterStamp.layers.slice(),
+      activeId: afterStamp.activeId,
+      selection: newMask
+    }));
+  };
+
+  App.cancelFloating = function () {
+    // Restore: the preDoc is... we didn't keep it explicitly. Easiest: undo.
+    App.floating = null;
+    App._selOffsetX = 0; App._selOffsetY = 0;
+    App.undo();
+  };
+
+  // ---------- transform / resize ----------
+  App.beginTransformFromSelection = function () {
+    var doc = App.getDoc();
+    if (!doc.selection || Selection.isEmpty(doc.selection)) return;
+    // Lift into floating (if not already floating)
+    if (!App.floating) {
+      var L = Doc.findLayer(doc, doc.activeId);
+      if (!L || L.locked) return;
+      var r = Floating.lift(doc, L, doc.selection);
+      if (!r) return;
+      App.setDocLive(Doc.replaceLayer(doc, L.id, { canvas: r.newLayerCanvas }));
+      App.floating = r.floating;
+    }
+    var f = App.floating;
+    var oc = document.createElement('canvas');
+    oc.width = f.canvas.width; oc.height = f.canvas.height;
+    oc.getContext('2d').drawImage(f.canvas, 0, 0);
+    App.transform = {
+      origCanvas: oc,
+      origX: f.x, origY: f.y,
+      origW: f.canvas.width, origH: f.canvas.height,
+      x: f.x, y: f.y, w: f.canvas.width, h: f.canvas.height,
+      grab: null,
+      grabStartSx: 0, grabStartSy: 0, grabStartBox: null,
+      preDoc: App.history.current()
+    };
+    App.requestRender();
+  };
+
+  App.commitTransform = function () {
+    if (!App.transform) return;
+    App.transform = null;
+    App.commitFloatingMove();   // bakes floating into source layer, pushes undo step
+    App.stageEl.style.cursor = 'default';
+  };
+
+  App.cancelTransform = function () {
+    if (!App.transform) return;
+    App.transform = null;
+    // Restore floating to original
+    if (App.floating) App.cancelFloating();
+    else App.requestRender();
+    App.stageEl.style.cursor = 'default';
+  };
+
+  // ---------- delete selected pixels ----------
+  App.deleteSelectedPixels = function () {
+    var doc = App.getDoc();
+    if (!doc.selection) return;
+    var L = Doc.findLayer(doc, doc.activeId);
+    if (!L || L.locked) return;
+    var bb = Selection.bbox(doc.selection);
+    if (!bb) return;
+    var newC = Doc.cloneCanvas(L.canvas);
+    var ctx = newC.getContext('2d');
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.drawImage(doc.selection, -L.x, -L.y);
+    ctx.globalCompositeOperation = 'source-over';
+    App.commit(Doc.replaceLayer(doc, L.id, { canvas: newC }));
+  };
+
+  // ---------- crop to selection ----------
+  App.cropToSelection = function () {
+    var doc = App.getDoc();
+    if (!doc.selection) return;
+    var bb = Selection.bbox(doc.selection);
+    if (!bb) return;
+    // New doc width/height = bb.w / bb.h. Shift every layer by -bb.x/-bb.y.
+    var newLayers = doc.layers.map(function (L) {
+      return Doc.newLayer({
+        id: L.id, name: L.name, canvas: L.canvas,
+        x: L.x - bb.x, y: L.y - bb.y,
+        visible: L.visible, locked: L.locked, opacity: L.opacity, blend: L.blend
+      });
+    });
+    App.commit(Doc.newDoc({
+      width: bb.w, height: bb.h,
+      layers: newLayers, activeId: doc.activeId, selection: null
+    }));
+    App._fitView();
+  };
+
+  // ---------- clipboard ----------
+  // Copy the pixels within the selection (intersected with active layer) as a
+  // PNG blob to the system clipboard. Also stash an "internal" record so a
+  // subsequent paste restores original doc position.
+  App.copySelection = function () { _copy(/*merged*/ false, /*cut*/ false); };
+  App.copyMerged = function () { _copy(/*merged*/ true, /*cut*/ false); };
+  App.cutSelection = function () { _copy(/*merged*/ false, /*cut*/ true); };
+
+  function _copy(merged, cut) {
+    var doc = App.getDoc();
+    if (!doc.selection) return;
+    var bb = Selection.bbox(doc.selection);
+    if (!bb) return;
+    var src;
+    if (merged) {
+      src = Render.composite(doc);
+    } else {
+      var L = Doc.findLayer(doc, doc.activeId);
+      if (!L) return;
+      src = document.createElement('canvas');
+      src.width = doc.width; src.height = doc.height;
+      src.getContext('2d').drawImage(L.canvas, L.x, L.y);
+    }
+    // Crop to bbox, clipped by selection mask
+    var out = document.createElement('canvas');
+    out.width = bb.w; out.height = bb.h;
+    var octx = out.getContext('2d');
+    octx.drawImage(src, -bb.x, -bb.y);
+    octx.globalCompositeOperation = 'destination-in';
+    octx.drawImage(doc.selection, -bb.x, -bb.y);
+    octx.globalCompositeOperation = 'source-over';
+
+    App._internalClipboard = { canvas: out, x: bb.x, y: bb.y };
+
+    out.toBlob(function (blob) {
+      if (blob && navigator.clipboard && window.ClipboardItem) {
+        try {
+          navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
+            .catch(function (e) { console.warn('clipboard.write failed', e); });
+        } catch (e) { console.warn('ClipboardItem not supported', e); }
+      }
+      if (cut) App.deleteSelectedPixels();
+    }, 'image/png');
+  }
+
+  // Internal paste: called from the global 'paste' handler after it reads the
+  // system clipboard. If the clipboard content matches our internal stash
+  // (same pixel data), restore at original position; else paste at 0,0 or
+  // paste center.
+  App.pasteCanvas = function (canvas) {
+    var doc = App.getDoc();
+    // Quick equivalence check vs internal clipboard: same size + sampled corner
+    var inside = App._internalClipboard;
+    var atX = 0, atY = 0, name = 'Pasted';
+    if (inside && inside.canvas.width === canvas.width && inside.canvas.height === canvas.height
+        && _sameCorner(inside.canvas, canvas)) {
+      atX = inside.x; atY = inside.y;
+    } else {
+      // center it
+      atX = Math.max(0, Math.round((doc.width - canvas.width) / 2));
+      atY = Math.max(0, Math.round((doc.height - canvas.height) / 2));
+    }
+    // Promote pasted content to a new layer at that offset
+    var L = Doc.newLayer({ name: name, canvas: canvas, x: atX, y: atY });
+    var layers = doc.layers.slice(); layers.push(L);
+    App.commit(Doc.newDoc({
+      width: doc.width, height: doc.height,
+      layers: layers, activeId: L.id, selection: doc.selection
+    }));
+  };
+
+  function _sameCorner(a, b) {
+    try {
+      var da = a.getContext('2d').getImageData(0, 0, 1, 1).data;
+      var db = b.getContext('2d').getImageData(0, 0, 1, 1).data;
+      for (var i = 0; i < 4; i++) if (da[i] !== db[i]) return false;
+      // one more sample center
+      var cx = (a.width / 2) | 0, cy = (a.height / 2) | 0;
+      var ea = a.getContext('2d').getImageData(cx, cy, 1, 1).data;
+      var eb = b.getContext('2d').getImageData(cx, cy, 1, 1).data;
+      for (var j = 0; j < 4; j++) if (ea[j] !== eb[j]) return false;
+      return true;
+    } catch (e) { return false; }
+  }
+
+  // ---------- sample document ----------
+  function buildSampleDoc() {
+    var W = 800, H = 600;
+    function fill(w, h, drawFn) {
+      var c = Doc.makeCanvas(w, h);
+      drawFn(c.getContext('2d'), w, h);
+      return c;
+    }
+    var bg = fill(W, H, function (ctx) {
+      var g = ctx.createLinearGradient(0, 0, 0, H);
+      g.addColorStop(0, '#1e2a4a'); g.addColorStop(1, '#0a0f1e');
+      ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    });
+    var sun = fill(260, 260, function (ctx, w, h) {
+      var g = ctx.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, w / 2);
+      g.addColorStop(0, 'rgba(255,220,120,1)');
+      g.addColorStop(0.7, 'rgba(255,160,60,0.6)');
+      g.addColorStop(1, 'rgba(255,100,40,0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(w / 2, h / 2, w / 2, 0, Math.PI * 2); ctx.fill();
+    });
+    var cloud = fill(360, 160, function (ctx, w, h) {
+      ctx.fillStyle = 'rgba(230,230,245,0.85)';
+      [[80, 100, 60], [140, 70, 55], [210, 90, 65], [270, 110, 50]].forEach(function (c) {
+        ctx.beginPath(); ctx.arc(c[0], c[1], c[2], 0, Math.PI * 2); ctx.fill();
+      });
+    });
+    var cloud2 = fill(300, 140, function (ctx, w, h) {
+      ctx.fillStyle = 'rgba(200,210,230,0.75)';
+      [[60, 90, 50], [120, 60, 45], [180, 80, 55], [230, 95, 40]].forEach(function (c) {
+        ctx.beginPath(); ctx.arc(c[0], c[1], c[2], 0, Math.PI * 2); ctx.fill();
+      });
+    });
+    var mountains = fill(W, 260, function (ctx, w, h) {
+      ctx.fillStyle = '#2a3b55';
+      ctx.beginPath();
+      ctx.moveTo(0, h);
+      ctx.lineTo(0, 150);
+      [120, 240, 360, 500, 650, 780].forEach(function (x, i) {
+        ctx.lineTo(x - 60, 150 - (i % 2 ? 60 : 110));
+        ctx.lineTo(x, 150 - (i % 2 ? 30 : 60));
+      });
+      ctx.lineTo(w, 180); ctx.lineTo(w, h); ctx.closePath(); ctx.fill();
+    });
+    var tree = fill(120, 180, function (ctx, w, h) {
+      ctx.fillStyle = '#6b3b1a'; ctx.fillRect(w / 2 - 8, h - 50, 16, 50);
+      ctx.fillStyle = '#2e6b2e';
+      ctx.beginPath(); ctx.arc(w / 2, h - 90, 48, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(w / 2 - 25, h - 60, 32, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(w / 2 + 25, h - 65, 36, 0, Math.PI * 2); ctx.fill();
+    });
+    var tree2 = fill(140, 200, function (ctx, w, h) {
+      ctx.fillStyle = '#5b2f14'; ctx.fillRect(w / 2 - 9, h - 60, 18, 60);
+      ctx.fillStyle = '#3a7a3a';
+      ctx.beginPath(); ctx.arc(w / 2, h - 110, 60, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(w / 2 - 35, h - 75, 40, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(w / 2 + 35, h - 80, 45, 0, Math.PI * 2); ctx.fill();
+    });
+
+    var layers = [
+      Doc.newLayer({ name: 'Sky', canvas: bg }),
+      Doc.newLayer({ name: 'Sun', canvas: sun, x: 500, y: 60 }),
+      Doc.newLayer({ name: 'Cloud A', canvas: cloud, x: 60, y: 90 }),
+      Doc.newLayer({ name: 'Cloud B', canvas: cloud2, x: 420, y: 150 }),
+      Doc.newLayer({ name: 'Mountains', canvas: mountains, x: 0, y: 260 }),
+      Doc.newLayer({ name: 'Tree Left', canvas: tree, x: 90, y: 400 }),
+      Doc.newLayer({ name: 'Tree Right', canvas: tree2, x: 600, y: 390 })
+    ];
+    return Doc.newDoc({ width: W, height: H, layers: layers });
+  }
+
+  // ---------- bootstrap ----------
+  function boot() {
+    UI.applyTitle();
+    UI.setupUnloadWarning(App);
+    App._toolsApi = Tools.init(App);
+    wireMenus();
+    App._updateToolOptions();
+
+    var d = buildSampleDoc();
+    App.history.push(d);
+    App.setDocLive(d);
+    LayersPanel.render(App);
+    App._fitView();
+    App.requestRender();
+    App._sampleUntouched = true;
+
+    window.addEventListener('resize', function () { App.requestRender(); });
+
+    // Expose for tests
+    window.PaintLab = {
+      App: App, Doc: Doc, Render: Render, HitTest: HitTest,
+      FileIO: FileIO, UI: UI, LayersPanel: LayersPanel, Tools: Tools,
+      Selection: Selection, Floating: Floating, Resize: Resize
+    };
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+})();

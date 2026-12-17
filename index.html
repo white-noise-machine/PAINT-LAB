@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Paint Lab</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <span id="app-title">Paint Lab</span>
+    <nav id="menu">
+      <button data-cmd="open">Open…</button>
+      <button data-cmd="paste-sample">Sample</button>
+      <button data-cmd="export-png">Export PNG</button>
+      <button data-cmd="export-jpg">Export JPG</button>
+      <button data-cmd="save-ora">Save .ora</button>
+      <span class="sep"></span>
+      <button data-cmd="undo" title="Ctrl+Z">Undo</button>
+      <button data-cmd="redo" title="Ctrl+Y">Redo</button>
+      <span class="sep"></span>
+      <button data-cmd="zoom-fit" title="Fit">Fit</button>
+      <button data-cmd="zoom-100" title="100%">100%</button>
+      <span id="zoom-label">100%</span>
+    </nav>
+  </header>
+
+  <aside id="tools">
+    <button class="tool active" data-tool="pick" title="Pick/Move (V)">V</button>
+    <button class="tool" data-tool="rect" title="Rectangle Select (S)">S</button>
+    <button class="tool" data-tool="wand" title="Magic Wand (W)">W</button>
+    <button class="tool" data-tool="move" title="Move Pixels (M)">M</button>
+    <div class="tool-sep"></div>
+    <button class="tool" data-cmd="transform" title="Transform selection (T)">T</button>
+    <button class="tool" data-cmd="crop" title="Crop to selection">⌧</button>
+  </aside>
+
+  <main id="viewport">
+    <canvas id="stage"></canvas>
+    <div id="hover-label"></div>
+    <div id="flash-overlay"></div>
+    <div id="tool-options">
+      <div class="opt-group" data-for="wand">
+        <label>Tol <input id="wand-tolerance" type="number" min="0" max="255" value="32" style="width:48px"></label>
+        <label><input id="wand-contig" type="checkbox" checked> Contiguous</label>
+        <label><input id="wand-sample-all" type="checkbox"> Sample all layers</label>
+      </div>
+      <div class="opt-group" data-for="any">
+        <span id="selection-info"></span>
+      </div>
+    </div>
+  </main>
+
+  <aside id="layers-panel">
+    <div class="panel-head">
+      <span>Layers</span>
+      <span class="panel-actions">
+        <button data-cmd="layer-add" title="Add">+</button>
+        <button data-cmd="layer-dup" title="Duplicate">D</button>
+        <button data-cmd="layer-merge" title="Merge down">▼</button>
+        <button data-cmd="layer-del" title="Delete">✕</button>
+      </span>
+    </div>
+    <div class="layer-controls">
+      <label>Opacity <input id="opacity-slider" type="range" min="0" max="100" value="100"></label>
+      <label>Blend
+        <select id="blend-select">
+          <option value="source-over">Normal</option>
+          <option value="multiply">Multiply</option>
+          <option value="screen">Screen</option>
+          <option value="overlay">Overlay</option>
+          <option value="darken">Darken</option>
+          <option value="lighten">Lighten</option>
+          <option value="color-dodge">Color Dodge</option>
+          <option value="color-burn">Color Burn</option>
+          <option value="hard-light">Hard Light</option>
+          <option value="soft-light">Soft Light</option>
+          <option value="difference">Difference</option>
+          <option value="exclusion">Exclusion</option>
+          <option value="hue">Hue</option>
+          <option value="saturation">Saturation</option>
+          <option value="color">Color</option>
+          <option value="luminosity">Luminosity</option>
+        </select>
+      </label>
+    </div>
+    <ul id="layer-list"></ul>
+  </aside>
+
+  <footer id="statusbar">
+    <span id="status-hover">—</span>
+    <span id="status-pos"></span>
+    <span id="status-doc"></span>
+  </footer>
+
+  <ul id="context-menu" class="hidden"></ul>
+  <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,.ora" hidden multiple>
+</div>
+
+<!-- Classic scripts, order matters -->
+<script src="js/doc.js"></script>
+<script src="js/selection.js"></script>
+<script src="js/floating.js"></script>
+<script src="js/render.js"></script>
+<script src="js/hittest.js"></script>
+<script src="js/resize.js"></script>
+<script src="js/tools.js"></script>
+<script src="js/layers_panel.js"></script>
+<script src="js/fileio.js"></script>
+<script src="js/ui.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
