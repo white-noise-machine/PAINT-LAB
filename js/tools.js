@@ -18,14 +18,18 @@ var Tools = (function () {
     dragPreDoc: null, dragThresholdMet: false,
     // selection drag
     selDragging: false, selStartX: 0, selStartY: 0, selCurX: 0, selCurY: 0,
-    selMode: 'replace', // 'replace' | 'add' | 'subtract'
+    selMode: 'replace', // 'replace' | 'add' | 'subtract' | 'intersect'
+    defaultSelMode: 'replace', // sticky mode from the toolbar buttons
     // move-pixels drag
     movingFloat: false, movePreDoc: null, moveStartSx: 0, moveStartSy: 0,
     moveStartFx: 0, moveStartFy: 0, moveAltCopy: false,
     // eraser stroke
     erasing: false,
     // brush preview position (for Erase tool)
-    brushX: null, brushY: null
+    brushX: null, brushY: null,
+    // zoom-tool drag rect (screen-space)
+    zoomDragging: false, zoomStartSx: 0, zoomStartSy: 0,
+    zoomCurSx: 0, zoomCurSy: 0, zoomOut: false, zoomMoved: false
   };
   var DRAG_PX = 4;
   var app = null;
@@ -51,11 +55,33 @@ var Tools = (function () {
     vp.addEventListener('wheel', onWheel, { passive: false });
     initPan(vp);
 
+    // Selection-mode toolbar buttons
+    document.querySelectorAll('.sel-mode-btn').forEach(function (b) {
+      b.addEventListener('click', function () {
+        cur.defaultSelMode = b.dataset.selmode;
+        document.querySelectorAll('.sel-mode-btn').forEach(function (x) {
+          x.classList.toggle('active', x === b);
+        });
+      });
+    });
+
     return {
       state: cur,
       setTool: setTool,
-      setAutoPick: function (b) { cur.autoPick = !!b; }
+      setAutoPick: function (b) { cur.autoPick = !!b; },
+      getSelMode: resolveSelMode
     };
+  }
+
+  // Resolve the effective selection combine mode: Shift/Alt at click time
+  // override the sticky toolbar mode. intersect = Shift + Alt.
+  function resolveSelMode(ev) {
+    if (ev && (ev.shiftKey || ev.altKey)) {
+      if (ev.shiftKey && ev.altKey) return 'intersect';
+      if (ev.shiftKey) return 'add';
+      if (ev.altKey) return 'subtract';
+    }
+    return cur.defaultSelMode || 'replace';
   }
 
   function setTool(name) {
@@ -70,21 +96,34 @@ var Tools = (function () {
 
   function _applyCursor() {
     var s = app.stageEl;
-    s.classList.remove('cur-pick', 'cur-cross', 'cur-wand', 'cur-move', 'cur-ctrl', 'cur-erase');
+    s.classList.remove('cur-pick', 'cur-cross', 'cur-wand', 'cur-move', 'cur-ctrl', 'cur-erase', 'cur-bucket', 'cur-hand', 'cur-zoom-in', 'cur-zoom-out');
     switch (cur.tool) {
       case 'pick': s.classList.add('cur-pick'); break;
       case 'rect': s.classList.add('cur-cross'); break;
       case 'wand': s.classList.add('cur-wand'); break;
       case 'move': s.classList.add('cur-move'); break;
       case 'erase': s.classList.add('cur-erase'); break;
+      case 'bucket': s.classList.add('cur-bucket'); break;
+      case 'hand': s.classList.add('cur-hand'); break;
+      case 'zoom': s.classList.add('cur-zoom-in'); break;
     }
   }
   function _ctrlCursorOn(ev) {
+    if ((ev.key === 'Alt' || ev.key === 'Control' || ev.key === 'Meta') && cur.tool === 'zoom') {
+      app.stageEl.classList.remove('cur-zoom-in');
+      app.stageEl.classList.add('cur-zoom-out');
+      return;
+    }
     if (ev.key !== 'Control') return;
     if (cur.tool === 'pick') return;  // Pick already picks without Ctrl
     app.stageEl.classList.add('cur-ctrl');
   }
   function _ctrlCursorOff(ev) {
+    if (ev && (ev.key === 'Alt' || ev.key === 'Control' || ev.key === 'Meta') && cur.tool === 'zoom') {
+      app.stageEl.classList.remove('cur-zoom-out');
+      app.stageEl.classList.add('cur-zoom-in');
+      return;
+    }
     if (ev && ev.key && ev.key !== 'Control') return;
     app.stageEl.classList.remove('cur-ctrl');
   }
@@ -126,6 +165,13 @@ var Tools = (function () {
       app.requestRender();
       return;
     }
+    if (cur.zoomDragging) {
+      cur.zoomCurSx = p.sx; cur.zoomCurSy = p.sy;
+      var dxz = p.sx - cur.zoomStartSx, dyz = p.sy - cur.zoomStartSy;
+      if (!cur.zoomMoved && Math.abs(dxz) + Math.abs(dyz) > DRAG_PX) cur.zoomMoved = true;
+      _drawZoomMarquee();
+      return;
+    }
     if (cur.tool === 'erase') {
       cur.brushX = p.x; cur.brushY = p.y;
       app.requestRender();
@@ -140,6 +186,7 @@ var Tools = (function () {
   function onDown(ev) {
     if (ev.button !== 0) return;
     if (app.spaceDown) return;
+    if (cur.tool === 'hand') return;  // let initPan handle it
     var p = docPtFromEvent(ev);
 
     if (app.transform) {
@@ -151,8 +198,9 @@ var Tools = (function () {
 
     var ctrl = ev.ctrlKey || ev.metaKey;
 
-    // Ctrl+click picks a layer from any tool except clone stamp (Stage 3).
-    if (ctrl && cur.tool !== 'pick') {
+    // Ctrl+click picks a layer from any tool except clone stamp (Stage 3)
+    // and the Zoom tool, where Ctrl is an explicit zoom-out modifier.
+    if (ctrl && cur.tool !== 'pick' && cur.tool !== 'zoom') {
       var hit = HitTest.pickTop(app.getDoc(), p.x, p.y);
       if (hit) app.setActive(hit.id);
       return;
@@ -163,6 +211,8 @@ var Tools = (function () {
     if (cur.tool === 'wand') { wandDown(ev, p); return; }
     if (cur.tool === 'move') { movePixelsDown(ev, p); return; }
     if (cur.tool === 'erase') { eraseDown(ev, p); return; }
+    if (cur.tool === 'bucket') { bucketDown(ev, p); return; }
+    if (cur.tool === 'zoom') { zoomDown(ev, p); return; }
   }
 
   function onUp(ev) {
@@ -199,6 +249,12 @@ var Tools = (function () {
       Eraser.commit(app);
       return;
     }
+    if (cur.zoomDragging) {
+      cur.zoomDragging = false;
+      _clearZoomMarquee();
+      zoomCommit(ev);
+      return;
+    }
   }
 
   // ---------- Eraser ----------
@@ -212,6 +268,128 @@ var Tools = (function () {
     Eraser.move(state, p.x, p.y);
     cur.brushX = p.x; cur.brushY = p.y;
     app.requestRender();
+    ev.preventDefault();
+  }
+
+  // ---------- Zoom tool ----------
+  function zoomDown(ev, p) {
+    cur.zoomDragging = true;
+    cur.zoomMoved = false;
+    cur.zoomStartSx = p.sx; cur.zoomStartSy = p.sy;
+    cur.zoomCurSx = p.sx; cur.zoomCurSy = p.sy;
+    cur.zoomOut = !!(ev.altKey || ev.ctrlKey || ev.metaKey);
+    ev.preventDefault();
+  }
+  function zoomCommit(ev) {
+    var r = app.viewportEl.getBoundingClientRect();
+    if (cur.zoomMoved) {
+      // Zoom to drag rect: center the viewport on it and set zoom = fit.
+      var sx1 = Math.min(cur.zoomStartSx, cur.zoomCurSx);
+      var sy1 = Math.min(cur.zoomStartSy, cur.zoomCurSy);
+      var sx2 = Math.max(cur.zoomStartSx, cur.zoomCurSx);
+      var sy2 = Math.max(cur.zoomStartSy, cur.zoomCurSy);
+      var sw = Math.max(1, sx2 - sx1), sh = Math.max(1, sy2 - sy1);
+      var d1 = app.viewport.screenToDoc(sx1, sy1);
+      var d2 = app.viewport.screenToDoc(sx2, sy2);
+      var dw = Math.max(0.001, d2.x - d1.x), dh = Math.max(0.001, d2.y - d1.y);
+      var nz = Math.min(r.width / dw, r.height / dh);
+      nz = Math.max(0.05, Math.min(64, nz));
+      app.viewport.zoom = nz;
+      // Center on the rect's doc center
+      var cxDoc = (d1.x + d2.x) / 2, cyDoc = (d1.y + d2.y) / 2;
+      app.viewport.tx = r.width / 2 - cxDoc * nz;
+      app.viewport.ty = r.height / 2 - cyDoc * nz;
+    } else {
+      // Click: zoom in (or out with Alt), anchored at the click point.
+      var f = cur.zoomOut ? 1 / 2 : 2;
+      app.viewport.zoomAt(f, cur.zoomStartSx, cur.zoomStartSy);
+    }
+    UI.setZoomLabel(app.viewport.zoom);
+    app.requestRender();
+  }
+  // Draw a transient marquee rectangle on the stage overlay. We piggyback on
+  // the selection-outline infrastructure by using a dedicated DOM element so
+  // we don't have to fight the compositing path.
+  var _zoomMarqueeEl = null;
+  function _ensureZoomMarquee() {
+    if (_zoomMarqueeEl) return _zoomMarqueeEl;
+    _zoomMarqueeEl = document.createElement('div');
+    _zoomMarqueeEl.id = 'zoom-marquee';
+    _zoomMarqueeEl.style.cssText = 'position:absolute;border:1px dashed #fff;' +
+      'background:rgba(255,255,255,0.08);pointer-events:none;z-index:50;' +
+      'box-shadow:0 0 0 1px rgba(0,0,0,0.6) inset;display:none';
+    app.viewportEl.appendChild(_zoomMarqueeEl);
+    return _zoomMarqueeEl;
+  }
+  function _drawZoomMarquee() {
+    var el = _ensureZoomMarquee();
+    var x = Math.min(cur.zoomStartSx, cur.zoomCurSx);
+    var y = Math.min(cur.zoomStartSy, cur.zoomCurSy);
+    var w = Math.abs(cur.zoomCurSx - cur.zoomStartSx);
+    var h = Math.abs(cur.zoomCurSy - cur.zoomStartSy);
+    el.style.left = x + 'px'; el.style.top = y + 'px';
+    el.style.width = w + 'px'; el.style.height = h + 'px';
+    el.style.display = 'block';
+  }
+  function _clearZoomMarquee() {
+    if (_zoomMarqueeEl) _zoomMarqueeEl.style.display = 'none';
+  }
+
+  // ---------- Paint Bucket ----------
+  function bucketDown(ev, p) {
+    var doc = app.getDoc();
+    if (p.x < 0 || p.y < 0 || p.x >= doc.width || p.y >= doc.height) return;
+    var layer = Doc.findLayer(doc, doc.activeId);
+    if (!layer || layer.locked) return;
+    var color = document.getElementById('bucket-color').value || '#000000';
+    var tolerance = parseInt(document.getElementById('bucket-tolerance').value, 10) || 0;
+    var opacity = (parseInt(document.getElementById('bucket-opacity').value, 10) || 100) / 100;
+    var contig = document.getElementById('bucket-contig').checked;
+    var sampleAll = document.getElementById('bucket-sample-all').checked;
+
+    // Build a doc-sized sample canvas (same strategy as the magic wand) so
+    // clicks on transparent padding around a layer still fill its empty area.
+    var sample = document.createElement('canvas');
+    sample.width = doc.width; sample.height = doc.height;
+    var sctx = sample.getContext('2d');
+    if (sampleAll) {
+      sctx.drawImage(Render.composite(doc), 0, 0);
+    } else {
+      sctx.drawImage(layer.canvas, layer.x, layer.y);
+    }
+
+    var region = Selection.fromMagicWand(doc.width, doc.height, sample, 0, 0,
+      p.x, p.y, tolerance, contig);
+    if (!region) return;
+
+    // Intersect fill region with the doc selection if present.
+    var fillMask = region;
+    if (doc.selection) {
+      var inter = document.createElement('canvas');
+      inter.width = doc.width; inter.height = doc.height;
+      var ictx = inter.getContext('2d');
+      ictx.drawImage(region, 0, 0);
+      ictx.globalCompositeOperation = 'destination-in';
+      ictx.drawImage(doc.selection, 0, 0);
+      fillMask = inter;
+    }
+
+    // Paint the color through the mask into a clone of the layer's canvas.
+    var newCanvas = Doc.cloneCanvas(layer.canvas);
+    var ctx = newCanvas.getContext('2d');
+    // Build a layer-sized paint canvas = color * mask, then draw onto layer.
+    var paint = document.createElement('canvas');
+    paint.width = layer.canvas.width; paint.height = layer.canvas.height;
+    var pctx = paint.getContext('2d');
+    pctx.fillStyle = color;
+    pctx.fillRect(0, 0, paint.width, paint.height);
+    pctx.globalCompositeOperation = 'destination-in';
+    pctx.drawImage(fillMask, -layer.x, -layer.y);
+    ctx.globalAlpha = opacity;
+    ctx.drawImage(paint, 0, 0);
+    ctx.globalAlpha = 1;
+
+    app.commit(Doc.replaceLayer(doc, layer.id, { canvas: newCanvas }));
     ev.preventDefault();
   }
 
@@ -266,7 +444,7 @@ var Tools = (function () {
     cur.selDragging = true;
     cur.selStartX = p.x; cur.selStartY = p.y;
     cur.selCurX = p.x; cur.selCurY = p.y;
-    cur.selMode = ev.shiftKey ? 'add' : (ev.altKey ? 'subtract' : 'replace');
+    cur.selMode = resolveSelMode(ev);
     ev.preventDefault();
   }
 
@@ -276,7 +454,7 @@ var Tools = (function () {
     var tolerance = parseInt(document.getElementById('wand-tolerance').value, 10) || 32;
     var contig = document.getElementById('wand-contig').checked;
     var sampleAll = document.getElementById('wand-sample-all').checked;
-    var mode = ev.shiftKey ? 'add' : (ev.altKey ? 'subtract' : 'replace');
+    var mode = resolveSelMode(ev);
     // Build a doc-sized sample so clicks outside the layer's own canvas rect
     // still work: transparent padding is selectable, so the wand can pick the
     // "empty space" around a layer's content.
@@ -301,7 +479,13 @@ var Tools = (function () {
   // ---------- Move Pixels ----------
   function movePixelsDown(ev, p) {
     var doc = app.getDoc();
-    if (!doc.selection) return;
+    // Move the whole active layer when there's no selection, or when the
+    // click lands outside the current selection. Only clicks INSIDE the
+    // selection lift pixels into a floating piece.
+    if (!app.floating && (!doc.selection || !Selection.contains(doc.selection, p.x, p.y))) {
+      pickOnDown(ev, p, false);
+      return;
+    }
     // If there's already a floating piece, drag it further; else lift.
     if (!app.floating) {
       var layer = Doc.findLayer(doc, doc.activeId);
@@ -373,8 +557,12 @@ var Tools = (function () {
       }
       if (ev.key === 'y' || ev.key === 'Y') { app.redo(); ev.preventDefault(); return; }
       if (ev.key === 'a' || ev.key === 'A') {
-        var d = app.getDoc();
-        app.commitSelection(Selection.all(d.width, d.height));
+        if (ev.shiftKey) {
+          app.selectOpaque('replace');
+        } else {
+          var d = app.getDoc();
+          app.commitSelection(Selection.all(d.width, d.height));
+        }
         ev.preventDefault(); return;
       }
       if (ev.key === 'd' || ev.key === 'D') {
@@ -393,13 +581,37 @@ var Tools = (function () {
       if (ev.key === 'x' || ev.key === 'X') {
         app.cutSelection(); ev.preventDefault(); return;
       }
+      if (ev.shiftKey && (ev.key === 'v' || ev.key === 'V')) {
+        document.querySelector('[data-cmd="paste-new-layer"]').click();
+        ev.preventDefault(); return;
+      }
+      if (ev.key === 's' || ev.key === 'S') {
+        document.querySelector(ev.shiftKey ? '[data-cmd="save-as"]' : '[data-cmd="save"]').click();
+        ev.preventDefault(); return;
+      }
+      if (ev.key === 'o' || ev.key === 'O') {
+        document.querySelector('[data-cmd="open"]').click();
+        ev.preventDefault(); return;
+      }
       // Paste is handled by window 'paste' event
       return;
     }
 
-    // Non-Ctrl key presses are suppressed while a form input has focus so the
-    // user can type into Size / Opacity / etc. without triggering tool shortcuts.
-    if (inInput) return;
+    // Single-letter tool switches should work even when a tool-options field
+    // (Size, Opacity, Tol, etc.) has focus — otherwise the user gets "dead"
+    // shortcut keys until they click back into the canvas. Blur the input
+    // and run the switch. Number/color inputs don't accept these letters as
+    // meaningful input, so we don't lose typing.
+    var TOOL_KEYS = { v:1, V:1, s:1, S:1, w:1, W:1, m:1, M:1, e:1, E:1,
+                      k:1, K:1, h:1, H:1, t:1, T:1, z:1, Z:1 };
+    var canSwitch = inInput && TOOL_KEYS[ev.key] && !ev.shiftKey && !ev.altKey &&
+                    !t.isContentEditable && t.tagName !== 'TEXTAREA';
+    if (canSwitch) {
+      t.blur();
+      // fall through to the tool-switch branch below
+    } else if (inInput) {
+      return;
+    }
 
     if (ev.key === ' ') { app.spaceDown = true; app.stageEl.classList.add('panning'); ev.preventDefault(); return; }
     if (ev.key === 'Escape') {
@@ -421,6 +633,9 @@ var Tools = (function () {
     if (ev.key === 'w' || ev.key === 'W') { setTool('wand'); return; }
     if (ev.key === 'm' || ev.key === 'M') { setTool('move'); return; }
     if (ev.key === 'e' || ev.key === 'E') { setTool('erase'); return; }
+    if (ev.key === 'k' || ev.key === 'K') { setTool('bucket'); return; }
+    if (ev.key === 'h' || ev.key === 'H') { setTool('hand'); return; }
+    if (ev.key === 'z' || ev.key === 'Z') { setTool('zoom'); return; }
     if (ev.key === 't' || ev.key === 'T') { app.beginTransformFromSelection(); return; }
     if (cur.tool === 'erase' && (ev.key === '[' || ev.key === ']')) {
       var inp = document.getElementById('erase-size');
@@ -456,6 +671,7 @@ var Tools = (function () {
     if (ev.ctrlKey || ev.metaKey) {
       var f = ev.deltaY < 0 ? 1.1 : 1 / 1.1;
       app.viewport.zoomAt(f, sx, sy);
+      UI.setZoomLabel(app.viewport.zoom);
     } else if (ev.shiftKey) {
       app.viewport.tx -= ev.deltaY;
     } else {
@@ -467,7 +683,8 @@ var Tools = (function () {
   function initPan(vp) {
     var panning = false, px = 0, py = 0, tx = 0, ty = 0;
     vp.addEventListener('mousedown', function (ev) {
-      if (ev.button === 1 || (ev.button === 0 && app.spaceDown)) {
+      if (ev.button === 1 || (ev.button === 0 && (app.spaceDown || cur.tool === 'hand'))) {
+        app.stageEl.classList.add('panning');
         panning = true; px = ev.clientX; py = ev.clientY;
         tx = app.viewport.tx; ty = app.viewport.ty;
         ev.preventDefault();
@@ -480,7 +697,17 @@ var Tools = (function () {
       app.requestRender();
     });
     window.addEventListener('mouseup', function (ev) {
-      if (panning && (ev.button === 1 || ev.button === 0)) panning = false;
+      if (panning && (ev.button === 1 || ev.button === 0)) {
+        panning = false;
+        if (!app.spaceDown) app.stageEl.classList.remove('panning');
+        // Belt-and-suspenders: whatever else happens on this mouseup, if we
+        // were panning with the Hand tool, Hand stays selected.
+        if (cur.tool === 'hand') {
+          document.querySelectorAll('[data-tool]').forEach(function (b) {
+            b.classList.toggle('active', b.dataset.tool === 'hand');
+          });
+        }
+      }
     });
   }
 

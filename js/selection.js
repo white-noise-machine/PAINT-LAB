@@ -30,7 +30,7 @@ var Selection = (function () {
   }
 
   // Combine current selection with a region canvas using an op.
-  // op: 'replace' | 'add' | 'subtract'
+  // op: 'replace' | 'add' | 'subtract' | 'intersect'
   // region = canvas of same doc size with alpha where you want the region.
   function combine(currentMask, region, op, docW, docH) {
     var out = makeMask(docW, docH);
@@ -45,6 +45,9 @@ var Selection = (function () {
       ctx.drawImage(region, 0, 0);
     } else if (op === 'subtract') {
       ctx.globalCompositeOperation = 'destination-out';
+      ctx.drawImage(region, 0, 0);
+    } else if (op === 'intersect') {
+      ctx.globalCompositeOperation = 'destination-in';
       ctx.drawImage(region, 0, 0);
     }
     return normalize(out);

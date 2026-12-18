@@ -14,6 +14,9 @@
     flashUntil: 0,
     spaceDown: false,
     savedMark: null,       // doc identity we consider "saved" (null = never)
+    saveHandle: null,      // FileSystemFileHandle for silent re-save (Ctrl+S)
+    saveFormat: null,      // 'png' | 'jpg' | 'ora' — matches saveHandle
+    saveName: null,        // filename last used (shown as suggestion in Save As)
     _sampleUntouched: true,
     _renderQueued: false,
     // Stage 2:
@@ -461,6 +464,10 @@
     App.history.push(doc);
     App.savedMark = options.markSaved ? doc : null;
     App._sampleUntouched = false;
+    App.saveHandle = null;
+    App.saveFormat = options.saveFormat || null;
+    App.saveName = options.saveName || null;
+    UI.applyTitle(App.saveName);
     App.setDocLive(doc);
     LayersPanel.render(App);
     App._fitView();
@@ -488,12 +495,33 @@
   function wireMenus() {
     document.querySelectorAll('[data-cmd]').forEach(function (btn) {
       var cmd = btn.dataset.cmd;
-      btn.addEventListener('click', function () { runCmd(cmd); });
+      btn.addEventListener('click', function () {
+        if (btn.classList.contains('disabled')) return;
+        runCmd(cmd);
+        _closeAllDropdowns();
+      });
+    });
+    document.querySelectorAll('[data-menu]').forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var key = btn.dataset.menu;
+        var dd = document.querySelector('[data-dropdown="' + key + '"]');
+        var wasOpen = !dd.classList.contains('hidden');
+        _closeAllDropdowns();
+        if (!wasOpen) {
+          dd.classList.remove('hidden');
+          btn.parentElement.classList.add('open');
+        }
+      });
+    });
+    document.addEventListener('mousedown', function (e) {
+      if (!e.target.closest('.menu-item')) _closeAllDropdowns();
     });
     document.querySelectorAll('[data-tool]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         App._toolsApi.setTool(btn.dataset.tool);
         _updateToolOptions();
+        btn.blur();
       });
     });
 
@@ -577,8 +605,28 @@
       }
     });
 
+    // Status-bar zoom slider + magnifier buttons
+    (function wireZoomSlider() {
+      var sl = document.getElementById('status-zoom-slider');
+      var zin = document.getElementById('status-zoom-in');
+      var zout = document.getElementById('status-zoom-out');
+      function applyZoom(nz) {
+        var vp = App.viewport;
+        var r = App.viewportEl.getBoundingClientRect();
+        // Zoom around the viewport center so the slider stays predictable.
+        vp.zoomAt(nz / vp.zoom, r.width / 2, r.height / 2);
+        UI.setZoomLabel(vp.zoom);
+        App.requestRender();
+      }
+      sl.addEventListener('input', function () {
+        applyZoom(UI.sliderToZoom(parseFloat(sl.value)));
+      });
+      zout.addEventListener('click', function () { applyZoom(App.viewport.zoom / 1.25); });
+      zin.addEventListener('click', function () { applyZoom(App.viewport.zoom * 1.25); });
+    })();
+
     // Live labels for erase sliders
-    ['erase-hardness', 'erase-opacity'].forEach(function (id) {
+    ['erase-hardness', 'erase-opacity', 'bucket-opacity'].forEach(function (id) {
       var inp = document.getElementById(id);
       var lbl = document.getElementById(id + '-val');
       if (inp && lbl) {
@@ -613,7 +661,7 @@
       chain = chain.then(function () {
         return FileIO.openFile(file).then(function (r) {
           if (r.kind === 'doc') {
-            App.replaceDoc(r.doc, { markSaved: true });
+            App.replaceDoc(r.doc, { markSaved: true, saveName: file.name, saveFormat: 'ora' });
             return;
           }
           // image
@@ -621,7 +669,7 @@
             App.replaceDoc(Doc.newDoc({
               width: r.canvas.width, height: r.canvas.height,
               layers: [r.layer]
-            }), { force: true });
+            }), { force: true, saveName: file.name });
           } else {
             App.addLayerFromCanvas(r.canvas, r.layer.name);
           }
@@ -633,16 +681,18 @@
 
   function runCmd(cmd) {
     switch (cmd) {
+      case 'new': openNewImageDialog(); break;
+      case 'todo': Todo.toggle(); break;
       case 'open': document.getElementById('file-input').click(); break;
       case 'paste-sample':
         if (App.hasUnsavedChanges() && !confirm('Replace current document with sample?')) return;
         App.replaceDoc(buildSampleDoc(), { force: true });
         App._sampleUntouched = true; break;
-      case 'export-png': FileIO.exportPNG(App.getDoc(), 'image.png'); break;
-      case 'export-jpg': FileIO.exportJPG(App.getDoc(), 'image.jpg'); break;
-      case 'save-ora':
-        FileIO.saveOra(App.getDoc(), 'image.ora').then(function () { App.markSaved(); });
-        break;
+      case 'export-png': saveAs('png'); break;
+      case 'export-jpg': saveAs('jpg'); break;
+      case 'save-ora':   saveAs('ora'); break;
+      case 'save':       quickSave(); break;
+      case 'save-as':    saveAs(App.saveFormat || 'ora'); break;
       case 'undo': App.undo(); break;
       case 'redo': App.redo(); break;
       case 'zoom-fit': App._fitView(); App.requestRender(); break;
@@ -664,6 +714,12 @@
         break;
       }
       case 'deselect': App.commitSelection(null); break;
+      case 'select-opaque': {
+        var m = (App._toolsApi && App._toolsApi.getSelMode) ? App._toolsApi.getSelMode(null) : 'replace';
+        App.selectOpaque(m);
+        break;
+      }
+      case 'paste-new-layer': pasteFromClipboardAsNewLayer(); break;
       case 'feather': {
         var doc = App.getDoc();
         if (!doc.selection) break;
@@ -675,6 +731,200 @@
     }
   }
 
+  // ---------- save / save-as ----------
+  function _saveFn(fmt) {
+    if (fmt === 'png') return FileIO.exportPNG;
+    if (fmt === 'jpg') return FileIO.exportJPG;
+    return FileIO.saveOra;
+  }
+  function _defaultName(fmt) {
+    return 'image.' + fmt;
+  }
+  function quickSave() {
+    var doc = App.getDoc();
+    if (!doc) return;
+    if (!App.saveHandle || !App.saveFormat) { saveAs(App.saveFormat || 'ora'); return; }
+    var fn = _saveFn(App.saveFormat);
+    Promise.resolve(fn(doc, App.saveName || _defaultName(App.saveFormat), App.saveHandle))
+      .then(function (handle) {
+        if (handle) { App.saveHandle = handle; App.markSaved(); }
+      });
+  }
+  function saveAs(fmt) {
+    var doc = App.getDoc();
+    if (!doc) return;
+    var name = App.saveName && _matchExt(App.saveName, fmt)
+      ? App.saveName
+      : _defaultName(fmt);
+    var fn = _saveFn(fmt);
+    Promise.resolve(fn(doc, name, null)).then(function (handle) {
+      if (handle) {
+        App.saveHandle = handle;
+        App.saveFormat = fmt;
+        App.saveName = handle.name || name;
+        UI.applyTitle(App.saveName);
+        App.markSaved();
+      }
+    });
+  }
+  function _matchExt(name, fmt) {
+    name = name.toLowerCase();
+    if (fmt === 'png') return name.endsWith('.png');
+    if (fmt === 'jpg') return name.endsWith('.jpg') || name.endsWith('.jpeg');
+    if (fmt === 'ora') return name.endsWith('.ora');
+    return false;
+  }
+
+  function _closeAllDropdowns() {
+    document.querySelectorAll('.dropdown').forEach(function (d) { d.classList.add('hidden'); });
+    document.querySelectorAll('.menu-item.open').forEach(function (m) { m.classList.remove('open'); });
+  }
+
+  // ---------- paste into new layer ----------
+  App.pasteCanvasAsNewLayer = function (canvas, name) {
+    var doc = App.getDoc();
+    if (!doc) {
+      App.replaceDoc(Doc.newDoc({
+        width: canvas.width, height: canvas.height,
+        layers: [Doc.newLayer({ name: name || 'Pasted', canvas: canvas })]
+      }), { force: true });
+      return;
+    }
+    var atX = Math.round((doc.width - canvas.width) / 2);
+    var atY = Math.round((doc.height - canvas.height) / 2);
+    var L = Doc.newLayer({ name: name || 'Pasted', canvas: canvas, x: atX, y: atY });
+    var layers = doc.layers.slice(); layers.push(L);
+    App.commit(Doc.newDoc({
+      width: doc.width, height: doc.height,
+      layers: layers, activeId: L.id, selection: doc.selection
+    }));
+  };
+
+  function pasteFromClipboardAsNewLayer() {
+    if (!navigator.clipboard || !navigator.clipboard.read) {
+      alert('Clipboard read not supported. Press Ctrl+V to paste.');
+      return;
+    }
+    navigator.clipboard.read().then(function (items) {
+      for (var i = 0; i < items.length; i++) {
+        var types = items[i].types || [];
+        for (var j = 0; j < types.length; j++) {
+          if (types[j].indexOf('image/') === 0) {
+            return items[i].getType(types[j]).then(function (blob) {
+              return FileIO.loadImageFromBlob(blob).then(function (img) {
+                App.pasteCanvasAsNewLayer(FileIO.imageToCanvas(img));
+              });
+            });
+          }
+        }
+      }
+      alert('No image on the clipboard.');
+    }).catch(function (err) {
+      alert('Clipboard read failed: ' + err.message);
+    });
+  }
+
+  // ---------- new image dialog ----------
+  var SWATCHES = [
+    'transparent',
+    '#ffffff', '#000000', '#808080',
+    '#ff3b30', '#ff9500', '#ffcc00',
+    '#34c759', '#00c7be', '#007aff',
+    '#5856d6', '#af52de', '#ff2d55'
+  ];
+  var _newDialogState = { bg: '#ffffff' };
+
+  function openNewImageDialog() {
+    var dlg = document.getElementById('new-image-dialog');
+    var sw = document.getElementById('new-swatches');
+    if (!sw.childElementCount) {
+      SWATCHES.forEach(function (c) {
+        var b = document.createElement('button');
+        b.className = 'swatch' + (c === 'transparent' ? ' transparent' : '');
+        if (c !== 'transparent') b.style.background = c;
+        b.dataset.color = c;
+        b.addEventListener('click', function () { _selectBg(c); });
+        sw.appendChild(b);
+      });
+      document.getElementById('new-custom').addEventListener('input', function () {
+        _selectBg(this.value);
+      });
+      document.getElementById('new-transparent').addEventListener('change', function () {
+        if (this.checked) _selectBg('transparent');
+      });
+      document.getElementById('new-cancel').addEventListener('click', closeNewImageDialog);
+      document.getElementById('new-create').addEventListener('click', createNewImage);
+      dlg.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') { e.preventDefault(); closeNewImageDialog(); }
+        else if (e.key === 'Enter') { e.preventDefault(); createNewImage(); }
+      });
+    }
+    _selectBg(_newDialogState.bg);
+    dlg.classList.remove('hidden');
+    document.getElementById('new-w').focus();
+    document.getElementById('new-w').select();
+  }
+  function _selectBg(color) {
+    _newDialogState.bg = color;
+    document.querySelectorAll('#new-swatches .swatch').forEach(function (b) {
+      b.classList.toggle('selected', b.dataset.color === color);
+    });
+    document.getElementById('new-transparent').checked = (color === 'transparent');
+    if (color !== 'transparent' && /^#[0-9a-f]{6}$/i.test(color)) {
+      document.getElementById('new-custom').value = color;
+    }
+  }
+  function closeNewImageDialog() {
+    document.getElementById('new-image-dialog').classList.add('hidden');
+  }
+  function createNewImage() {
+    var w = parseInt(document.getElementById('new-w').value, 10);
+    var h = parseInt(document.getElementById('new-h').value, 10);
+    if (!(w > 0) || !(h > 0) || w > 16384 || h > 16384) {
+      alert('Width and height must be between 1 and 16384.');
+      return;
+    }
+    if (App.hasUnsavedChanges() &&
+        !confirm('Create new image? Unsaved changes will be lost.')) return;
+    var bg = _newDialogState.bg;
+    var c = Doc.makeCanvas(w, h);
+    if (bg !== 'transparent') {
+      var ctx = c.getContext('2d');
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, w, h);
+    }
+    var doc = Doc.newDoc({
+      width: w, height: h,
+      layers: [Doc.newLayer({ name: 'Background', canvas: c })]
+    });
+    App.replaceDoc(doc, { force: true });
+    App._sampleUntouched = false;
+    closeNewImageDialog();
+  }
+
+  // ---------- select opaque pixels of a layer ----------
+  // Build a selection mask from a layer's alpha channel. Layers often sit at
+  // an offset (layer.x/y) and have a canvas smaller than the doc — this
+  // handles that.  mode: 'replace' (default) | 'add' | 'subtract' | 'intersect'
+  App.selectOpaque = function (mode, layerId) {
+    var doc = App.getDoc();
+    var L = Doc.findLayer(doc, layerId || doc.activeId);
+    if (!L) return;
+    var region = Selection.makeMask(doc.width, doc.height);
+    region.getContext('2d').drawImage(L.canvas, L.x, L.y);
+    // Values >= 128 are "in"; normalize() inside combine takes care of the
+    // threshold. Here we just pass the alpha canvas through.
+    var combined;
+    if (mode === 'intersect' && doc.selection) {
+      // Selection.combine has no 'intersect' — synthesize it via subtract-of-inverse.
+      var inv = Selection.invert(region, doc.width, doc.height);
+      combined = Selection.combine(doc.selection, inv, 'subtract', doc.width, doc.height);
+    } else {
+      combined = Selection.combine(doc.selection, region, mode || 'replace', doc.width, doc.height);
+    }
+    App.commitSelection(combined);
+  };
+
   // ---------- floating / move pixels ----------
   App.commitFloatingMove = function () {
     if (!App.floating) return;
@@ -683,9 +933,21 @@
     var doc = App.live;
     var L = Doc.findLayer(doc, App.floating.layerId);
     if (!L) { App.floating = null; App.requestRender(); return; }
-    var merged = Doc.cloneCanvas(L.canvas);
-    merged.getContext('2d').drawImage(App.floating.canvas,
-      App.floating.x - L.x, App.floating.y - L.y);
+    // The stamp may land outside L.canvas; grow the canvas and shift L's
+    // origin so nothing gets clipped.
+    var fx1 = App.floating.x, fy1 = App.floating.y;
+    var fx2 = fx1 + App.floating.canvas.width;
+    var fy2 = fy1 + App.floating.canvas.height;
+    var lx1 = L.x, ly1 = L.y;
+    var lx2 = lx1 + L.canvas.width, ly2 = ly1 + L.canvas.height;
+    var nx1 = Math.min(lx1, fx1), ny1 = Math.min(ly1, fy1);
+    var nx2 = Math.max(lx2, fx2), ny2 = Math.max(ly2, fy2);
+    var merged = document.createElement('canvas');
+    merged.width = nx2 - nx1; merged.height = ny2 - ny1;
+    var mctx = merged.getContext('2d');
+    mctx.drawImage(L.canvas, lx1 - nx1, ly1 - ny1);
+    mctx.drawImage(App.floating.canvas, fx1 - nx1, fy1 - ny1);
+    var newLx = nx1, newLy = ny1;
     // Also shift the selection mask to the floating piece's new position
     var newMask = null;
     if (doc.selection) {
@@ -700,7 +962,7 @@
     }
     App.floating = null;
     App._selOffsetX = 0; App._selOffsetY = 0;
-    var afterStamp = Doc.replaceLayer(doc, L.id, { canvas: merged });
+    var afterStamp = Doc.replaceLayer(doc, L.id, { canvas: merged, x: newLx, y: newLy });
     App.commit(Doc.newDoc({
       width: afterStamp.width, height: afterStamp.height,
       layers: afterStamp.layers.slice(),
@@ -747,6 +1009,27 @@
 
   App.commitTransform = function () {
     if (!App.transform) return;
+    var t = App.transform;
+    // Replace the live selection with one that matches the transformed bbox
+    // so marching ants hug the resized pixels after commit (otherwise the
+    // selection — still carrying the pre-transform shape — would appear to
+    // "drop" away from the content).
+    var live = App.live;
+    if (live && live.selection) {
+      var newSel = Selection.rect(live.width, live.height, t.x, t.y, t.w, t.h);
+      App.setDocLive(Doc.newDoc({
+        width: live.width, height: live.height,
+        layers: live.layers.slice(), activeId: live.activeId,
+        selection: newSel
+      }));
+      // Keep the floating piece's origin bbox aligned with its current spot so
+      // commitFloatingMove's selection-shift step is a no-op (we've already
+      // set the final mask).
+      if (App.floating) {
+        App.floating.originBBox = { x: App.floating.x, y: App.floating.y,
+          w: App.floating.canvas.width, h: App.floating.canvas.height };
+      }
+    }
     App.transform = null;
     App.commitFloatingMove();   // bakes floating into source layer, pushes undo step
     App.stageEl.style.cursor = 'default';

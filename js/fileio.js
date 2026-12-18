@@ -245,6 +245,13 @@ var FileIO = (function () {
       entries.push({ name: 'mergedimage.png', data: bytes });
     }));
 
+    if (typeof Todo !== 'undefined' && Todo.getContent) {
+      var todoHtml = Todo.getContent();
+      if (todoHtml) {
+        entries.push({ name: 'paint_lab/todo.html', data: enc.encode(todoHtml) });
+      }
+    }
+
     // thumbnail (max 256)
     var thumb = document.createElement('canvas');
     var r = Math.min(256 / doc.width, 256 / doc.height, 1);
@@ -329,6 +336,10 @@ var FileIO = (function () {
         });
       });
       return Promise.all(layerJobs).then(function (layers) {
+        var todoBytes = files.get('paint_lab/todo.html');
+        if (todoBytes && typeof Todo !== 'undefined' && Todo.setContent) {
+          Todo.setContent(new TextDecoder().decode(todoBytes));
+        }
         return Doc.newDoc({ width: W, height: H, layers: layers });
       });
     });
@@ -357,7 +368,25 @@ var FileIO = (function () {
   // available — needed because some Chromium-derived browsers (e.g. Comet)
   // intercept <a download> clicks on blob: URLs and copy them to the clipboard
   // instead of downloading. Falls back to the legacy <a download> trick.
-  function saveBlob(blob, filename, acceptTypes) {
+  // Write a blob to disk.
+  // - If `existingHandle` is given and writable, overwrites silently (no dialog).
+  // - Otherwise opens the save dialog (via showSaveFilePicker if available) and
+  //   returns the new FileSystemFileHandle for callers to retain.
+  // Returns Promise<FileSystemFileHandle | null>. null = legacy download path
+  // (no handle available) or user cancelled.
+  function saveBlob(blob, filename, acceptTypes, existingHandle) {
+    if (existingHandle && existingHandle.createWritable) {
+      return existingHandle.createWritable().then(function (w) {
+        return w.write(blob).then(function () { return w.close(); });
+      }).then(function () { return existingHandle; })
+        .catch(function (err) {
+          console.warn('overwrite failed, falling back to picker', err);
+          return _pickAndWrite(blob, filename, acceptTypes);
+        });
+    }
+    return _pickAndWrite(blob, filename, acceptTypes);
+  }
+  function _pickAndWrite(blob, filename, acceptTypes) {
     if (window.showSaveFilePicker) {
       return window.showSaveFilePicker({
         suggestedName: filename,
@@ -365,17 +394,16 @@ var FileIO = (function () {
       }).then(function (handle) {
         return handle.createWritable().then(function (w) {
           return w.write(blob).then(function () { return w.close(); });
-        });
+        }).then(function () { return handle; });
       }).catch(function (err) {
-        // User cancelled the dialog — not an error.
-        if (err && err.name === 'AbortError') return;
-        // API failed for another reason: fall back.
+        if (err && err.name === 'AbortError') return null;
         console.warn('showSaveFilePicker failed, using fallback', err);
         _legacyDownload(blob, filename);
+        return null;
       });
     }
     _legacyDownload(blob, filename);
-    return Promise.resolve();
+    return Promise.resolve(null);
   }
   function _legacyDownload(blob, filename) {
     var a = document.createElement('a');
@@ -389,33 +417,37 @@ var FileIO = (function () {
     }, 2000);  // give the browser time to actually start the download
   }
 
-  function exportPNG(doc, filename) {
+  function exportPNG(doc, filename, handle) {
     var merged = Render.composite(doc);
-    merged.toBlob(function (b) {
-      saveBlob(b, filename || 'image.png', [
-        { description: 'PNG image', accept: { 'image/png': ['.png'] } }
-      ]);
-    }, 'image/png');
+    return new Promise(function (res) {
+      merged.toBlob(function (b) {
+        res(saveBlob(b, filename || 'image.png', [
+          { description: 'PNG image', accept: { 'image/png': ['.png'] } }
+        ], handle));
+      }, 'image/png');
+    });
   }
-  function exportJPG(doc, filename) {
+  function exportJPG(doc, filename, handle) {
     var merged = Render.composite(doc);
     var flat = document.createElement('canvas');
     flat.width = doc.width; flat.height = doc.height;
     var ctx = flat.getContext('2d');
     ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, flat.width, flat.height);
     ctx.drawImage(merged, 0, 0);
-    flat.toBlob(function (b) {
-      saveBlob(b, filename || 'image.jpg', [
-        { description: 'JPEG image', accept: { 'image/jpeg': ['.jpg', '.jpeg'] } }
-      ]);
-    }, 'image/jpeg', 0.92);
+    return new Promise(function (res) {
+      flat.toBlob(function (b) {
+        res(saveBlob(b, filename || 'image.jpg', [
+          { description: 'JPEG image', accept: { 'image/jpeg': ['.jpg', '.jpeg'] } }
+        ], handle));
+      }, 'image/jpeg', 0.92);
+    });
   }
-  function saveOra(doc, filename) {
+  function saveOra(doc, filename, handle) {
     return writeOra(doc).then(function (bytes) {
       var blob = new Blob([bytes], { type: 'image/openraster' });
       return saveBlob(blob, filename || 'image.ora', [
         { description: 'OpenRaster layered image', accept: { 'image/openraster': ['.ora'] } }
-      ]);
+      ], handle);
     });
   }
 

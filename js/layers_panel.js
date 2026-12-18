@@ -56,15 +56,33 @@ var LayersPanel = (function () {
           e.stopPropagation();
           app.commit(Doc.replaceLayer(app.getDoc(), L.id, { locked: !L.locked }));
         });
-        li.addEventListener('click', function () { app.setActive(L.id); });
+        tw.addEventListener('click', function (e) {
+          // Ctrl/Cmd-click a layer thumbnail → load its non-transparent
+          // pixels as a selection. Shift/Alt modify the current selection.
+          if (e.ctrlKey || e.metaKey) {
+            e.stopPropagation();
+            var mode = 'replace';
+            if (e.shiftKey && e.altKey) mode = 'intersect';
+            else if (e.shiftKey) mode = 'add';
+            else if (e.altKey) mode = 'subtract';
+            app.selectOpaque(mode, L.id);
+          }
+        });
+        li.addEventListener('click', function (e) {
+          if (e.ctrlKey || e.metaKey) return;  // thumbnail handler ran
+          app.setActive(L.id);
+        });
         li.addEventListener('mouseenter', function () { app.setHoverLayer(L, 0, 0, true); });
         li.addEventListener('mouseleave', function () { app.setHoverLayer(null, 0, 0); });
-        name.addEventListener('dblclick', function (e) {
+        function beginRename(e) {
+          e.preventDefault();
           e.stopPropagation();
           name.setAttribute('contenteditable', 'true');
           name.focus();
           document.getSelection().selectAllChildren(name);
-        });
+        }
+        name.addEventListener('dblclick', beginRename);
+        li.addEventListener('contextmenu', beginRename);
         name.addEventListener('blur', function () {
           name.removeAttribute('contenteditable');
           var v = name.textContent.trim() || 'Layer';

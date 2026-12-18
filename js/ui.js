@@ -6,10 +6,11 @@ var UI = (function () {
   // ONE place to rename the app.
   var APP_TITLE = 'Paint Lab';
 
-  function applyTitle() {
-    document.title = APP_TITLE;
+  function applyTitle(filename) {
+    var full = filename ? (filename + ' — ' + APP_TITLE) : APP_TITLE;
+    document.title = full;
     var el = document.getElementById('app-title');
-    if (el) el.textContent = APP_TITLE;
+    if (el) el.textContent = full;
   }
 
   function setupUnloadWarning(app) {
@@ -33,10 +34,30 @@ var UI = (function () {
   }
   function setStatusDoc(doc) {
     var s = document.getElementById('status-doc');
-    s.textContent = doc ? (doc.width + ' × ' + doc.height + '  ·  ' + doc.layers.length + ' layer' + (doc.layers.length === 1 ? '' : 's')) : '';
+    if (!doc) { s.textContent = ''; return; }
+    var txt = doc.width + ' × ' + doc.height + '  ·  ' + doc.layers.length + ' layer' + (doc.layers.length === 1 ? '' : 's');
+    if (doc.selection) {
+      var bb = Selection.bbox(doc.selection);
+      if (bb) txt += '  ·  sel ' + bb.w + ' × ' + bb.h;
+    }
+    s.textContent = txt;
+  }
+  var ZOOM_MIN = 0.05, ZOOM_MAX = 64, ZOOM_SLIDER_MAX = 1000;
+  function zoomToSlider(z) {
+    z = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, z));
+    return Math.round(ZOOM_SLIDER_MAX * Math.log(z / ZOOM_MIN) / Math.log(ZOOM_MAX / ZOOM_MIN));
+  }
+  function sliderToZoom(v) {
+    v = Math.max(0, Math.min(ZOOM_SLIDER_MAX, v));
+    return ZOOM_MIN * Math.pow(ZOOM_MAX / ZOOM_MIN, v / ZOOM_SLIDER_MAX);
   }
   function setZoomLabel(z) {
-    document.getElementById('zoom-label').textContent = Math.round(z * 100) + '%';
+    var pct = Math.round(z * 100) + '%';
+    document.getElementById('zoom-label').textContent = pct;
+    var sv = document.getElementById('status-zoom-val');
+    if (sv) sv.textContent = pct;
+    var sl = document.getElementById('status-zoom-slider');
+    if (sl && document.activeElement !== sl) sl.value = zoomToSlider(z);
   }
 
   // Hover label near cursor
@@ -63,6 +84,8 @@ var UI = (function () {
     setStatusPos: setStatusPos,
     setStatusDoc: setStatusDoc,
     setZoomLabel: setZoomLabel,
+    sliderToZoom: sliderToZoom,
+    zoomToSlider: zoomToSlider,
     setHoverLabel: setHoverLabel
   };
 })();
