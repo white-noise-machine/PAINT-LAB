@@ -120,7 +120,10 @@ var Doc = (function () {
   };
   History.prototype._trim = function () {
     // measure unique canvases across past+future
-    while (this.past.length > 1) {
+    // Always keep at least MIN_UNDO prior states so undo doesn't go permanently
+    // dead on large docs that exceed the byte cap in a single state.
+    var MIN_UNDO = 10;
+    while (this.past.length > MIN_UNDO) {
       var seen = new Set();
       var bytes = 0;
       function tally(doc) {
@@ -132,7 +135,6 @@ var Doc = (function () {
       for (var i = 0; i < this.past.length; i++) tally(this.past[i]);
       for (var j = 0; j < this.future.length; j++) tally(this.future[j]);
       if (bytes <= HISTORY_BYTES_CAP) break;
-      // Drop oldest past entry. Current state (last) is always kept.
       this.past.shift();
     }
   };

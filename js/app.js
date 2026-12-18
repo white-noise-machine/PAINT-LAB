@@ -36,6 +36,10 @@
     App.live = doc;
     UI.setStatusDoc(doc);
     UI.setZoomLabel(App.viewport.zoom);
+    App.refreshTitle();
+  };
+  App.refreshTitle = function () {
+    UI.applyTitle(App.saveName, App.hasUnsavedChanges());
   };
 
   // Commit: push NEW doc into history as a new step.
@@ -587,13 +591,17 @@
               if (confirm('Pasted image is larger than canvas. Expand canvas to fit?')) {
                 var W = Math.max(doc.width, canvas.width);
                 var H = Math.max(doc.height, canvas.height);
-                var newDoc = Doc.newDoc({
+                var newL = Doc.newLayer({ name: 'Pasted', canvas: canvas });
+                var layers = doc.layers.slice();
+                var activeIdx = _findIdx(layers, doc.activeId);
+                var insertAt = activeIdx < 0 ? layers.length : activeIdx + 1;
+                layers.splice(insertAt, 0, newL);
+                App.commit(Doc.newDoc({
                   width: W, height: H,
-                  layers: doc.layers.concat([Doc.newLayer({ name: 'Pasted', canvas: canvas })]),
-                  activeId: doc.activeId, selection: doc.selection
-                });
-                App.commit(newDoc);
-                App.setActive(newDoc.layers[newDoc.layers.length - 1].id);
+                  layers: layers,
+                  activeId: newL.id, selection: doc.selection
+                }));
+                LayersPanel.beginRename(newL.id);
                 return;
               }
             }
@@ -732,11 +740,6 @@
   }
 
   // ---------- save / save-as ----------
-  function _saveFn(fmt) {
-    if (fmt === 'png') return FileIO.exportPNG;
-    if (fmt === 'jpg') return FileIO.exportJPG;
-    return FileIO.saveOra;
-  }
   function _defaultName(fmt) {
     return 'image.' + fmt;
   }
@@ -744,10 +747,18 @@
     var doc = App.getDoc();
     if (!doc) return;
     if (!App.saveHandle || !App.saveFormat) { saveAs(App.saveFormat || 'ora'); return; }
-    var fn = _saveFn(App.saveFormat);
-    Promise.resolve(fn(doc, App.saveName || _defaultName(App.saveFormat), App.saveHandle))
-      .then(function (handle) {
-        if (handle) { App.saveHandle = handle; App.markSaved(); }
+    var fmt = App.saveFormat;
+    var handle = App.saveHandle;
+    FileIO.buildBlob(fmt, doc)
+      .then(function (blob) { return FileIO.writeToHandle(blob, handle); })
+      .then(function () {
+        App.markSaved();
+        App.refreshTitle();
+        UI.flashToast('Saved ' + (App.saveName || _defaultName(fmt)));
+      })
+      .catch(function (err) {
+        console.warn('save failed', err);
+        UI.flashToast('Save failed');
       });
   }
   function saveAs(fmt) {
@@ -756,15 +767,40 @@
     var name = App.saveName && _matchExt(App.saveName, fmt)
       ? App.saveName
       : _defaultName(fmt);
-    var fn = _saveFn(fmt);
-    Promise.resolve(fn(doc, name, null)).then(function (handle) {
-      if (handle) {
-        App.saveHandle = handle;
-        App.saveFormat = fmt;
-        App.saveName = handle.name || name;
-        UI.applyTitle(App.saveName);
-        App.markSaved();
+    // Pick the destination FIRST (user-activation is fresh), THEN build the
+    // blob. Otherwise multi-step async blob generation (OpenRaster) expires
+    // the activation and the picker gets skipped, dumping the file into the
+    // default Downloads folder via <a download>.
+    FileIO.pickSaveHandle(fmt, name).then(function (handle) {
+      if (!handle) {
+        // Picker unavailable or user cancelled. If unavailable, fall back to
+        // <a download>. If cancelled (also returns null) we can't distinguish
+        // cleanly — check by API presence.
+        if (!window.showSaveFilePicker) {
+          return FileIO.buildBlob(fmt, doc).then(function (blob) {
+            FileIO.legacyDownload(blob, name);
+            App.saveFormat = fmt;
+            App.saveName = name;
+            App.markSaved();
+            App.refreshTitle();
+            UI.flashToast('Downloaded ' + name);
+          });
+        }
+        return null; // user cancelled
       }
+      return FileIO.buildBlob(fmt, doc).then(function (blob) {
+        return FileIO.writeToHandle(blob, handle).then(function () {
+          App.saveHandle = handle;
+          App.saveFormat = fmt;
+          App.saveName = handle.name || name;
+          App.markSaved();
+          App.refreshTitle();
+          UI.flashToast('Saved ' + App.saveName);
+        });
+      });
+    }).catch(function (err) {
+      console.warn('save-as failed', err);
+      UI.flashToast('Save failed');
     });
   }
   function _matchExt(name, fmt) {
@@ -780,7 +816,34 @@
     document.querySelectorAll('.menu-item.open').forEach(function (m) { m.classList.remove('open'); });
   }
 
+  // ---------- paste placement ----------
+  // If a selection exists, center the pasted canvas on the selection bbox
+  // and clip it through the selection mask. Returns { canvas, x, y } in doc
+  // space. If no selection, returns null and caller uses its own default
+  // position.
+  function _pasteWithSelection(doc, canvas) {
+    if (!doc.selection) return null;
+    var bb = Selection.bbox(doc.selection);
+    if (!bb) return null;
+    var cx = bb.x + bb.w / 2;
+    var cy = bb.y + bb.h / 2;
+    var atX = Math.round(cx - canvas.width / 2);
+    var atY = Math.round(cy - canvas.height / 2);
+    // Clip: draw paste, then mask through the selection (intersected with
+    // the paste rect), using destination-in.
+    var clipped = Doc.makeCanvas(canvas.width, canvas.height);
+    var ctx = clipped.getContext('2d');
+    ctx.drawImage(canvas, 0, 0);
+    ctx.globalCompositeOperation = 'destination-in';
+    ctx.drawImage(doc.selection, -atX, -atY);
+    ctx.globalCompositeOperation = 'source-over';
+    return { canvas: clipped, x: atX, y: atY };
+  }
+
   // ---------- paste into new layer ----------
+  // Inserts the new layer directly ABOVE the currently active layer
+  // (immediately on top of it in the layer list). If a selection is active,
+  // the paste is centered on the selection and clipped to its shape.
   App.pasteCanvasAsNewLayer = function (canvas, name) {
     var doc = App.getDoc();
     if (!doc) {
@@ -790,15 +853,30 @@
       }), { force: true });
       return;
     }
-    var atX = Math.round((doc.width - canvas.width) / 2);
-    var atY = Math.round((doc.height - canvas.height) / 2);
-    var L = Doc.newLayer({ name: name || 'Pasted', canvas: canvas, x: atX, y: atY });
-    var layers = doc.layers.slice(); layers.push(L);
+    var placed = _pasteWithSelection(doc, canvas);
+    var layerCanvas, atX, atY;
+    if (placed) {
+      layerCanvas = placed.canvas; atX = placed.x; atY = placed.y;
+    } else {
+      layerCanvas = canvas;
+      atX = Math.round((doc.width - canvas.width) / 2);
+      atY = Math.round((doc.height - canvas.height) / 2);
+    }
+    var L = Doc.newLayer({ name: name || 'Pasted', canvas: layerCanvas, x: atX, y: atY });
+    var layers = doc.layers.slice();
+    var activeIdx = _findIdx(layers, doc.activeId);
+    var insertAt = activeIdx < 0 ? layers.length : activeIdx + 1;
+    layers.splice(insertAt, 0, L);
     App.commit(Doc.newDoc({
       width: doc.width, height: doc.height,
       layers: layers, activeId: L.id, selection: doc.selection
     }));
+    LayersPanel.beginRename(L.id);
   };
+  function _findIdx(layers, id) {
+    for (var i = 0; i < layers.length; i++) if (layers[i].id === id) return i;
+    return -1;
+  }
 
   function pasteFromClipboardAsNewLayer() {
     if (!navigator.clipboard || !navigator.clipboard.read) {
@@ -1127,28 +1205,49 @@
   }
 
   // Internal paste: called from the global 'paste' handler after it reads the
-  // system clipboard. If the clipboard content matches our internal stash
-  // (same pixel data), restore at original position; else paste at 0,0 or
-  // paste center.
+  // system clipboard. Draws the pasted image INTO the active layer. If there
+  // is no active layer or it's locked, falls back to pasteCanvasAsNewLayer so
+  // the paste still goes somewhere useful.
   App.pasteCanvas = function (canvas) {
     var doc = App.getDoc();
-    // Quick equivalence check vs internal clipboard: same size + sampled corner
-    var inside = App._internalClipboard;
-    var atX = 0, atY = 0, name = 'Pasted';
-    if (inside && inside.canvas.width === canvas.width && inside.canvas.height === canvas.height
-        && _sameCorner(inside.canvas, canvas)) {
-      atX = inside.x; atY = inside.y;
-    } else {
-      // center it
-      atX = Math.max(0, Math.round((doc.width - canvas.width) / 2));
-      atY = Math.max(0, Math.round((doc.height - canvas.height) / 2));
+    var active = null;
+    for (var i = 0; i < doc.layers.length; i++) {
+      if (doc.layers[i].id === doc.activeId) { active = doc.layers[i]; break; }
     }
-    // Promote pasted content to a new layer at that offset
-    var L = Doc.newLayer({ name: name, canvas: canvas, x: atX, y: atY });
-    var layers = doc.layers.slice(); layers.push(L);
-    App.commit(Doc.newDoc({
-      width: doc.width, height: doc.height,
-      layers: layers, activeId: L.id, selection: doc.selection
+    if (!active || active.locked) { App.pasteCanvasAsNewLayer(canvas); return; }
+
+    // Position + clipping: selection takes precedence. Otherwise, match the
+    // internal clipboard's origin (copy/paste-in-place), else center on doc.
+    var pasteCanvas = canvas;
+    var atX, atY;
+    var placed = _pasteWithSelection(doc, canvas);
+    if (placed) {
+      pasteCanvas = placed.canvas; atX = placed.x; atY = placed.y;
+    } else {
+      var inside = App._internalClipboard;
+      if (inside && inside.canvas.width === canvas.width && inside.canvas.height === canvas.height
+          && _sameCorner(inside.canvas, canvas)) {
+        atX = inside.x; atY = inside.y;
+      } else {
+        atX = Math.max(0, Math.round((doc.width - canvas.width) / 2));
+        atY = Math.max(0, Math.round((doc.height - canvas.height) / 2));
+      }
+    }
+
+    // Grow the active layer canvas to the union of its current content and
+    // the paste rect, then composite.
+    var oldL = active.x, oldT = active.y;
+    var oldR = active.x + active.canvas.width, oldB = active.y + active.canvas.height;
+    var newL = Math.min(oldL, atX), newT = Math.min(oldT, atY);
+    var newR = Math.max(oldR, atX + pasteCanvas.width), newB = Math.max(oldB, atY + pasteCanvas.height);
+    var w = newR - newL, h = newB - newT;
+    var merged = Doc.makeCanvas(w, h);
+    var mctx = merged.getContext('2d');
+    mctx.drawImage(active.canvas, oldL - newL, oldT - newT);
+    mctx.drawImage(pasteCanvas, atX - newL, atY - newT);
+
+    App.commit(Doc.replaceLayer(doc, active.id, {
+      canvas: merged, x: newL, y: newT
     }));
   };
 

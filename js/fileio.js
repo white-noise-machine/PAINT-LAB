@@ -374,6 +374,40 @@ var FileIO = (function () {
   //   returns the new FileSystemFileHandle for callers to retain.
   // Returns Promise<FileSystemFileHandle | null>. null = legacy download path
   // (no handle available) or user cancelled.
+  // Accept-types for each format. Kept here so saveAs can pre-pick a handle
+  // before the (potentially slow) blob is built — critical because
+  // showSaveFilePicker requires a fresh user-activation gesture, and multi-step
+  // async blob generation (e.g. OpenRaster PNG-encoding every layer) expires
+  // it, triggering the <a download> fallback into the default Downloads folder.
+  var ACCEPT = {
+    png: [{ description: 'PNG image', accept: { 'image/png': ['.png'] } }],
+    jpg: [{ description: 'JPEG image', accept: { 'image/jpeg': ['.jpg', '.jpeg'] } }],
+    ora: [{ description: 'OpenRaster layered image', accept: { 'application/octet-stream': ['.ora'] } }]
+  };
+  var DEFAULT_NAME = { png: 'image.png', jpg: 'image.jpg', ora: 'image.ora' };
+
+  // Pick a destination handle while we still have user activation.
+  // Resolves to a FileSystemFileHandle, or null if user cancelled or the
+  // picker API is unavailable (caller should use the legacy download path).
+  function pickSaveHandle(fmt, filename) {
+    if (!window.showSaveFilePicker) return Promise.resolve(null);
+    return window.showSaveFilePicker({
+      suggestedName: filename || DEFAULT_NAME[fmt],
+      types: ACCEPT[fmt] || []
+    }).catch(function (err) {
+      if (err && err.name === 'AbortError') return null;
+      console.warn('showSaveFilePicker failed', err);
+      return null;
+    });
+  }
+
+  // Write a blob to an already-picked handle.
+  function writeToHandle(blob, handle) {
+    return handle.createWritable().then(function (w) {
+      return w.write(blob).then(function () { return w.close(); });
+    }).then(function () { return handle; });
+  }
+
   function saveBlob(blob, filename, acceptTypes, existingHandle) {
     if (existingHandle && existingHandle.createWritable) {
       return existingHandle.createWritable().then(function (w) {
@@ -442,6 +476,27 @@ var FileIO = (function () {
       }, 'image/jpeg', 0.92);
     });
   }
+  // Build the output blob for a given format. Used by the pick-first save flow.
+  function buildBlob(fmt, doc) {
+    if (fmt === 'png') {
+      var merged = Render.composite(doc);
+      return new Promise(function (res) { merged.toBlob(function (b) { res(b); }, 'image/png'); });
+    }
+    if (fmt === 'jpg') {
+      var m = Render.composite(doc);
+      var flat = document.createElement('canvas');
+      flat.width = doc.width; flat.height = doc.height;
+      var ctx = flat.getContext('2d');
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, flat.width, flat.height);
+      ctx.drawImage(m, 0, 0);
+      return new Promise(function (res) { flat.toBlob(function (b) { res(b); }, 'image/jpeg', 0.92); });
+    }
+    // ora
+    return writeOra(doc).then(function (bytes) {
+      return new Blob([bytes], { type: 'application/octet-stream' });
+    });
+  }
+
   function saveOra(doc, filename, handle) {
     return writeOra(doc).then(function (bytes) {
       var blob = new Blob([bytes], { type: 'image/openraster' });
@@ -456,6 +511,11 @@ var FileIO = (function () {
     exportPNG: exportPNG,
     exportJPG: exportJPG,
     saveOra: saveOra,
+    pickSaveHandle: pickSaveHandle,
+    writeToHandle: writeToHandle,
+    buildBlob: buildBlob,
+    legacyDownload: _legacyDownload,
+    defaultName: function (fmt) { return DEFAULT_NAME[fmt]; },
     writeOra: writeOra,     // exposed for tests
     readOra: readOra,       // exposed for tests
     loadImageFromBlob: loadImageFromBlob,

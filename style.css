@@ -209,7 +209,10 @@ body {
   border: 1px solid var(--bg-4);
   width: 22px; height: 22px; cursor: pointer; font: inherit;
   border-radius: 2px;
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 0;
 }
+.panel-actions button svg { display: block; }
 .panel-actions button:hover { background: var(--bg-4); }
 .layer-controls {
   padding: 6px 8px;
@@ -224,6 +227,42 @@ body {
   padding: 2px; font: inherit;
   flex: 1;
 }
+
+.layer-search {
+  position: relative;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.layer-search input {
+  width: 100%;
+  background: var(--bg-3); color: var(--fg);
+  border: 1px solid var(--bg-4);
+  padding: 3px 22px 3px 6px;
+  font: inherit;
+  border-radius: 2px;
+  box-sizing: border-box;
+}
+.layer-search input::placeholder { color: var(--fg-dim); }
+.layer-search input:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
+#layer-search-clear {
+  position: absolute;
+  right: 12px; top: 50%; transform: translateY(-50%);
+  background: transparent; color: var(--fg-dim);
+  border: none; cursor: pointer;
+  width: 18px; height: 18px; padding: 0;
+  font-size: 14px; line-height: 1;
+  display: none;
+}
+#layer-search-clear:hover { color: var(--fg); }
+.layer-search.has-query #layer-search-clear { display: block; }
+/* Search: non-hits dimmed, hits emphasized (accent outline + brighter name). */
+#layer-list.searching .layer-row { opacity: 0.4; }
+#layer-list.searching .layer-row.search-hit {
+  opacity: 1;
+  background: var(--row-active);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+#layer-list.searching .layer-row.search-hit .name { color: var(--accent); }
 
 #layer-list {
   flex: 1; overflow-y: auto;
@@ -274,6 +313,29 @@ body {
 }
 #status-hover { color: var(--fg); margin-left: auto; text-align: right; }
 #status-hover b { color: var(--accent); font-weight: 600; }
+#toast {
+  position: fixed;
+  top: 48px;
+  left: 50%;
+  transform: translate(-50%, -8px);
+  padding: 8px 14px;
+  background: var(--bg-3);
+  color: #ff9500;
+  border: 1px solid var(--bg-4);
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 180ms ease, transform 180ms ease;
+  z-index: 1000;
+  white-space: nowrap;
+}
+#toast.show {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
 
 #status-zoom {
   display: flex; align-items: center; gap: 6px;

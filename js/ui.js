@@ -6,11 +6,25 @@ var UI = (function () {
   // ONE place to rename the app.
   var APP_TITLE = 'Paint Lab';
 
-  function applyTitle(filename) {
-    var full = filename ? (filename + ' — ' + APP_TITLE) : APP_TITLE;
+  function applyTitle(filename, dirty) {
+    var base = filename ? (filename + ' — ' + APP_TITLE) : APP_TITLE;
+    var full = dirty ? ('• ' + base) : base;
     document.title = full;
     var el = document.getElementById('app-title');
     if (el) el.textContent = full;
+  }
+
+  var _toastTimer = null;
+  function flashToast(msg) {
+    var el = document.getElementById('toast');
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add('show');
+    if (_toastTimer) clearTimeout(_toastTimer);
+    _toastTimer = setTimeout(function () {
+      el.classList.remove('show');
+      _toastTimer = setTimeout(function () { el.textContent = ''; }, 250);
+    }, 1500);
   }
 
   function setupUnloadWarning(app) {
@@ -86,6 +100,7 @@ var UI = (function () {
     setZoomLabel: setZoomLabel,
     sliderToZoom: sliderToZoom,
     zoomToSlider: zoomToSlider,
-    setHoverLabel: setHoverLabel
+    setHoverLabel: setHoverLabel,
+    flashToast: flashToast
   };
 })();

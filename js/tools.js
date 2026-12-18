@@ -548,6 +548,11 @@ var Tools = (function () {
     var inInput = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' ||
                         t.isContentEditable);
 
+    // The layer-search field is a full shortcut sink: all keys go to it,
+    // including Ctrl combos (so Ctrl+A select-all-text works inside it).
+    // Esc is handled by the search field itself to clear + blur.
+    if (t && t.id === 'layer-search') return;
+
     // Ctrl/Meta combinations ALWAYS go to the app, even when a tool-options
     // input has focus. Otherwise typing in Size/Opacity would eat Ctrl+Z.
     if (ev.ctrlKey || ev.metaKey) {

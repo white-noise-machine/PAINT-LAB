@@ -3,6 +3,51 @@
 
 var LayersPanel = (function () {
 
+  var _query = '';
+  var _app = null;
+
+  function applyFilter() {
+    var list = document.getElementById('layer-list');
+    if (list) list.classList.toggle('searching', !!_query);
+    var rows = document.querySelectorAll('#layer-list .layer-row');
+    var q = _query;
+    rows.forEach(function (row) {
+      if (!q) { row.classList.remove('search-hit'); return; }
+      var nameEl = row.querySelector('.name');
+      var name = (nameEl && nameEl.textContent) || '';
+      var hit = name.toLowerCase().indexOf(q) !== -1;
+      row.classList.toggle('search-hit', hit);
+    });
+  }
+
+  function initSearch(app) {
+    if (_app) return; // once
+    _app = app;
+    var input = document.getElementById('layer-search');
+    var clear = document.getElementById('layer-search-clear');
+    var wrap = input && input.parentElement;
+    if (!input) return;
+    input.addEventListener('input', function () {
+      _query = input.value.trim().toLowerCase();
+      if (wrap) wrap.classList.toggle('has-query', !!_query);
+      applyFilter();
+    });
+    input.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') {
+        input.value = ''; _query = '';
+        if (wrap) wrap.classList.remove('has-query');
+        applyFilter();
+        input.blur();
+      }
+    });
+    clear.addEventListener('click', function () {
+      input.value = ''; _query = '';
+      wrap.classList.remove('has-query');
+      applyFilter();
+      input.focus();
+    });
+  }
+
   function thumbCanvas(layer) {
     var c = document.createElement('canvas');
     c.width = 32; c.height = 24;
@@ -15,6 +60,7 @@ var LayersPanel = (function () {
   }
 
   function render(app) {
+    initSearch(app);
     var list = document.getElementById('layer-list');
     list.innerHTML = '';
     var doc = app.getDoc();
@@ -56,20 +102,19 @@ var LayersPanel = (function () {
           e.stopPropagation();
           app.commit(Doc.replaceLayer(app.getDoc(), L.id, { locked: !L.locked }));
         });
+        function ctrlSelectOpaque(e) {
+          e.stopPropagation();
+          var mode = 'replace';
+          if (e.shiftKey && e.altKey) mode = 'intersect';
+          else if (e.shiftKey) mode = 'add';
+          else if (e.altKey) mode = 'subtract';
+          app.selectOpaque(mode, L.id);
+        }
         tw.addEventListener('click', function (e) {
-          // Ctrl/Cmd-click a layer thumbnail → load its non-transparent
-          // pixels as a selection. Shift/Alt modify the current selection.
-          if (e.ctrlKey || e.metaKey) {
-            e.stopPropagation();
-            var mode = 'replace';
-            if (e.shiftKey && e.altKey) mode = 'intersect';
-            else if (e.shiftKey) mode = 'add';
-            else if (e.altKey) mode = 'subtract';
-            app.selectOpaque(mode, L.id);
-          }
+          if (e.ctrlKey || e.metaKey) ctrlSelectOpaque(e);
         });
         li.addEventListener('click', function (e) {
-          if (e.ctrlKey || e.metaKey) return;  // thumbnail handler ran
+          if (e.ctrlKey || e.metaKey) { ctrlSelectOpaque(e); return; }
           app.setActive(L.id);
         });
         li.addEventListener('mouseenter', function () { app.setHoverLayer(L, 0, 0, true); });
@@ -128,6 +173,7 @@ var LayersPanel = (function () {
       op.value = Math.round(active.opacity * 100);
       bl.value = active.blend;
     }
+    applyFilter();
   }
 
   function scrollActiveIntoView() {
@@ -135,5 +181,21 @@ var LayersPanel = (function () {
     if (row) row.scrollIntoView({ block: 'nearest' });
   }
 
-  return { render: render, scrollActiveIntoView: scrollActiveIntoView };
+  // Put the given layer's name into edit mode with its text pre-selected.
+  // Call after the row has been rendered (e.g. after an App.commit tick).
+  function beginRename(id) {
+    var row = document.querySelector('.layer-row[data-id="' + id + '"]');
+    if (!row) return;
+    var name = row.querySelector('.name');
+    if (!name) return;
+    name.setAttribute('contenteditable', 'true');
+    name.focus();
+    var sel = document.getSelection();
+    sel.removeAllRanges();
+    var range = document.createRange();
+    range.selectNodeContents(name);
+    sel.addRange(range);
+  }
+
+  return { render: render, scrollActiveIntoView: scrollActiveIntoView, beginRename: beginRename };
 })();

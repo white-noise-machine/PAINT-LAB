@@ -155,7 +155,15 @@
         <button data-cmd="layer-add" title="Add">+</button>
         <button data-cmd="layer-dup" title="Duplicate">D</button>
         <button data-cmd="layer-merge" title="Merge down">▼</button>
-        <button data-cmd="layer-del" title="Delete">✕</button>
+        <button data-cmd="layer-del" title="Delete" aria-label="Delete">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 4h10"/>
+            <path d="M6.5 4V2.75h3V4"/>
+            <path d="M4.25 4l.6 9.25a1 1 0 0 0 1 .95h4.3a1 1 0 0 0 1-.95L11.75 4"/>
+            <path d="M6.75 6.5v5.5"/>
+            <path d="M9.25 6.5v5.5"/>
+          </svg>
+        </button>
       </span>
     </div>
     <div class="layer-controls">
@@ -180,6 +188,10 @@
           <option value="luminosity">Luminosity</option>
         </select>
       </label>
+    </div>
+    <div class="layer-search">
+      <input id="layer-search" type="text" placeholder="Search layers…" autocomplete="off" spellcheck="false">
+      <button id="layer-search-clear" type="button" title="Clear" aria-label="Clear">×</button>
     </div>
     <ul id="layer-list"></ul>
   </aside>
@@ -209,6 +221,7 @@
     </div>
   </footer>
 
+  <div id="toast"></div>
   <ul id="context-menu" class="hidden"></ul>
   <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,.ora" hidden multiple>
 
