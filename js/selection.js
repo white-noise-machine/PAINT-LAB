@@ -195,6 +195,53 @@ var Selection = (function () {
     return d[3] > 0;
   }
 
+  // Grow (positive n) or shrink (negative n) the selection by |n| pixels.
+  // Implemented as blur-then-threshold: blur with radius ~ |n|/2 and threshold
+  // at a low (grow) or high (shrink) alpha. For shrink we grow the inverse
+  // and re-invert. Works on any mask shape, preserves holes, and treats
+  // partial-alpha (feathered) edges sensibly.
+  function grow(mask, n) {
+    n = n | 0;
+    if (!mask || n === 0) return cloneMask(mask);
+    var w = mask.width, h = mask.height;
+    if (n > 0) return _dilate(mask, n, w, h);
+    return _erode(mask, -n, w, h);
+  }
+  function _dilate(mask, n, w, h) {
+    // Stamp the mask onto 1 + 4*ring offsets per unit distance so every pixel
+    // within Chebyshev distance n ends up marked. Fast for small n (< ~30),
+    // exact at corners. For larger n fall back to blur+threshold.
+    if (n > 10) return _dilateBlur(mask, n, w, h);
+    var out = makeMask(w, h);
+    var ctx = out.getContext('2d');
+    for (var dy = -n; dy <= n; dy++) {
+      for (var dx = -n; dx <= n; dx++) {
+        if (dx * dx + dy * dy > n * n) continue;
+        ctx.drawImage(mask, dx, dy);
+      }
+    }
+    return out;
+  }
+  function _dilateBlur(mask, n, w, h) {
+    var out = makeMask(w, h);
+    var ctx = out.getContext('2d');
+    ctx.filter = 'blur(' + Math.max(1, (n / 1.5) | 0) + 'px)';
+    ctx.drawImage(mask, 0, 0);
+    ctx.filter = 'none';
+    // Threshold: any alpha ≥ 1 becomes 255 (dilate).
+    var img = ctx.getImageData(0, 0, w, h);
+    var d = img.data;
+    for (var i = 3; i < d.length; i += 4) d[i] = d[i] >= 8 ? 255 : 0;
+    ctx.putImageData(img, 0, 0);
+    return out;
+  }
+  function _erode(mask, n, w, h) {
+    // Erode = invert, dilate, invert.
+    var inv = invert(mask, w, h);
+    var grown = _dilate(inv, n, w, h);
+    return invert(grown, w, h);
+  }
+
   // Feather: blur the mask alpha by `radius` pixels using the browser's
   // built-in CSS filter. Non-destructive — returns a new canvas, leaves the
   // input alone.
@@ -220,6 +267,7 @@ var Selection = (function () {
     fromMagicWand: fromMagicWand,
     contains: contains,
     feather: feather,
+    grow: grow,
     THRESHOLD: THRESHOLD
   };
 })();

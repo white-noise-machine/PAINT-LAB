@@ -19,13 +19,22 @@
       <button data-cmd="export-jpg">JPG</button>
       <button data-cmd="save-ora">.ora</button>
       <span class="sep"></span>
+      <button data-cmd="snapshot" title="Snapshot to browser storage (Ctrl+Alt+S)">📸 Snapshot</button>
+      <button data-cmd="snapshots" title="Open snapshot list to restore or delete">Snapshots…</button>
+      <span class="sep"></span>
       <div class="menu-item">
         <button class="menu-top" data-menu="edit">Edit ▾</button>
         <ul class="dropdown hidden" data-dropdown="edit">
           <li data-cmd="undo"><span>Undo</span><span class="shortcut">Ctrl+Z</span></li>
           <li data-cmd="redo"><span>Redo</span><span class="shortcut">Ctrl+Y</span></li>
           <li class="sep-h"></li>
+          <li data-cmd="cut"><span>Cut</span><span class="shortcut">Ctrl+X</span></li>
+          <li data-cmd="copy"><span>Copy</span><span class="shortcut">Ctrl+C</span></li>
+          <li data-cmd="copy-merged"><span>Copy Merged</span><span class="shortcut">Ctrl+Shift+C</span></li>
+          <li data-cmd="paste"><span>Paste</span><span class="shortcut">Ctrl+V</span></li>
           <li data-cmd="paste-new-layer"><span>Paste into New Layer</span><span class="shortcut">Ctrl+Shift+V</span></li>
+          <li data-cmd="copy-to-new-layer"><span>Copy Selection to New Layer</span><span class="shortcut">Ctrl+J</span></li>
+          <li data-cmd="cut-to-new-layer"><span>Cut Selection to New Layer</span><span class="shortcut">Ctrl+Shift+J</span></li>
           <li class="sep-h"></li>
           <li data-cmd="select-opaque"><span>Select Opaque Pixels</span><span class="shortcut">Ctrl+Shift+A</span></li>
         </ul>
@@ -143,6 +152,16 @@
         <button id="btn-select-opaque" class="opt-btn" data-cmd="select-opaque" title="Select non-transparent pixels of the active layer (Ctrl+Shift+A, or Ctrl-click a layer thumbnail)">◧ Opaque</button>
         <label>Feather <input id="feather-radius" type="number" min="0" max="100" value="2" style="width:40px"></label>
         <button id="btn-feather" class="opt-btn" data-cmd="feather" title="Feather selection by N px">Apply</button>
+        <span class="sep"></span>
+        <label title="Grow (+) or shrink (−) the selection">Resize
+          <input id="grow-amount" type="number" value="0" step="1" style="width:52px">
+          <select id="grow-unit" title="Units for the resize amount">
+            <option value="px" selected>px</option>
+            <option value="pct">%</option>
+          </select>
+          <input id="grow-slider" type="range" min="-100" max="100" value="0" step="1" style="width:110px" title="Drag to preview live; release to commit">
+        </label>
+        <button id="btn-grow-apply" class="opt-btn" data-cmd="grow-apply" title="Commit the current resize value">Apply</button>
         <span id="selection-info"></span>
       </div>
     </div>
@@ -261,6 +280,7 @@
 <script src="js/layers_panel.js"></script>
 <script src="js/fileio.js"></script>
 <script src="js/todo.js"></script>
+<script src="js/autosave.js"></script>
 <script src="js/ui.js"></script>
 <script src="js/app.js"></script>
 </body>

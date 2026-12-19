@@ -401,14 +401,26 @@ var FileIO = (function () {
     });
   }
 
-  // Write a blob to an already-picked handle.
+  // Write a blob to an already-picked handle. REFUSES to open the writable
+  // if the blob is null/empty — createWritable() truncates the file the
+  // moment it opens, so a bad blob would otherwise leave a 0-byte file on
+  // disk. Rejecting instead preserves the previous version.
   function writeToHandle(blob, handle) {
+    if (!blob || typeof blob.size !== 'number' || blob.size === 0) {
+      return Promise.reject(new Error(
+        'Refusing to write empty blob (size=' + (blob && blob.size) +
+        '). Previous file preserved.'
+      ));
+    }
     return handle.createWritable().then(function (w) {
       return w.write(blob).then(function () { return w.close(); });
     }).then(function () { return handle; });
   }
 
   function saveBlob(blob, filename, acceptTypes, existingHandle) {
+    if (!blob || !blob.size) {
+      return Promise.reject(new Error('Refusing to save empty blob. Previous file preserved.'));
+    }
     if (existingHandle && existingHandle.createWritable) {
       return existingHandle.createWritable().then(function (w) {
         return w.write(blob).then(function () { return w.close(); });
@@ -421,6 +433,9 @@ var FileIO = (function () {
     return _pickAndWrite(blob, filename, acceptTypes);
   }
   function _pickAndWrite(blob, filename, acceptTypes) {
+    if (!blob || !blob.size) {
+      return Promise.reject(new Error('Refusing to save empty blob.'));
+    }
     if (window.showSaveFilePicker) {
       return window.showSaveFilePicker({
         suggestedName: filename,
@@ -477,10 +492,19 @@ var FileIO = (function () {
     });
   }
   // Build the output blob for a given format. Used by the pick-first save flow.
+  // REJECTS if the encoder yields null/empty bytes, so the save path never
+  // tries to write a zero-byte file.
   function buildBlob(fmt, doc) {
+    function toBlobOr(c, type, quality) {
+      return new Promise(function (res, rej) {
+        c.toBlob(function (b) {
+          if (!b || !b.size) rej(new Error('Encoder returned empty blob for ' + type));
+          else res(b);
+        }, type, quality);
+      });
+    }
     if (fmt === 'png') {
-      var merged = Render.composite(doc);
-      return new Promise(function (res) { merged.toBlob(function (b) { res(b); }, 'image/png'); });
+      return toBlobOr(Render.composite(doc), 'image/png');
     }
     if (fmt === 'jpg') {
       var m = Render.composite(doc);
@@ -489,11 +513,14 @@ var FileIO = (function () {
       var ctx = flat.getContext('2d');
       ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, flat.width, flat.height);
       ctx.drawImage(m, 0, 0);
-      return new Promise(function (res) { flat.toBlob(function (b) { res(b); }, 'image/jpeg', 0.92); });
+      return toBlobOr(flat, 'image/jpeg', 0.92);
     }
     // ora
     return writeOra(doc).then(function (bytes) {
-      return new Blob([bytes], { type: 'application/octet-stream' });
+      if (!bytes || !bytes.length) throw new Error('writeOra produced empty output');
+      var blob = new Blob([bytes], { type: 'application/octet-stream' });
+      if (!blob.size) throw new Error('OpenRaster blob is empty');
+      return blob;
     });
   }
 

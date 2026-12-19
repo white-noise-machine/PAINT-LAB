@@ -41,7 +41,7 @@ var Tools = (function () {
     var stage = app.stageEl;
 
     stage.addEventListener('mousemove', onMove);
-    stage.addEventListener('mouseleave', function () { app.setHoverLayer(null, 0, 0); });
+    stage.addEventListener('mouseleave', function () { app.setHoverLayer(null, 0, 0); _clearRaisePreview(); });
     stage.addEventListener('mousedown', onDown);
     window.addEventListener('mouseup', onUp);
     stage.addEventListener('contextmenu', onContext);
@@ -51,6 +51,7 @@ var Tools = (function () {
     window.addEventListener('keydown', _ctrlCursorOn);
     window.addEventListener('keyup', _ctrlCursorOff);
     window.addEventListener('blur', _ctrlCursorOff);
+    window.addEventListener('blur', _clearRaisePreview);
 
     vp.addEventListener('wheel', onWheel, { passive: false });
     initPan(vp);
@@ -198,11 +199,39 @@ var Tools = (function () {
 
     var ctrl = ev.ctrlKey || ev.metaKey;
 
-    // Ctrl+click picks a layer from any tool except clone stamp (Stage 3)
-    // and the Zoom tool, where Ctrl is an explicit zoom-out modifier.
-    if (ctrl && cur.tool !== 'pick' && cur.tool !== 'zoom') {
-      var hit = HitTest.pickTop(app.getDoc(), p.x, p.y);
-      if (hit) app.setActive(hit.id);
+    // Ctrl+click on the canvas: pick a layer under the cursor and visually
+    // raise it to the top (render-only, cleared on mouseup / key-up).
+    // Repeated Ctrl-clicks at the same spot cycle DOWN through overlapping
+    // layers, revealing ones hidden underneath. Any click elsewhere resets
+    // the cycle. Ctrl+Shift+click: actually move the currently-cycled layer
+    // to the top of the stack (one undo step). The Zoom tool uses Ctrl as
+    // its zoom-out modifier, so it's exempt.
+    if (ctrl && cur.tool !== 'zoom') {
+      var hits = HitTest.pickAll(app.getDoc(), p.x, p.y);
+      if (!hits.length) { _clearRaisePreview(); cur.raiseCycle = null; return; }
+      var px = Math.round(p.x), py = Math.round(p.y);
+      var CYCLE_TOL = 3;
+      var rc = cur.raiseCycle;
+      var sameSpot = rc && Math.abs(rc.x - px) <= CYCLE_TOL && Math.abs(rc.y - py) <= CYCLE_TOL;
+      var idx;
+      if (sameSpot) {
+        idx = (rc.index + 1) % hits.length;
+      } else {
+        idx = 0;
+      }
+      var target = hits[idx];
+      cur.raiseCycle = { x: px, y: py, index: idx };
+      app.setActive(target.id);
+      if (ev.shiftKey) {
+        app.moveLayerToTop(target.id);
+        _clearRaisePreview();
+        cur.raiseCycle = null;
+      } else {
+        app.raiseLayerPreviewId = target.id;
+        cur.raisePreviewActive = true;
+        app.requestRender();
+      }
+      ev.preventDefault();
       return;
     }
 
@@ -590,8 +619,17 @@ var Tools = (function () {
         document.querySelector('[data-cmd="paste-new-layer"]').click();
         ev.preventDefault(); return;
       }
+      if (ev.key === 'j' || ev.key === 'J') {
+        if (ev.shiftKey) app.cutSelectionToNewLayer();
+        else app.copySelectionToNewLayer();
+        ev.preventDefault(); return;
+      }
       if (ev.key === 's' || ev.key === 'S') {
-        document.querySelector(ev.shiftKey ? '[data-cmd="save-as"]' : '[data-cmd="save"]').click();
+        if (ev.altKey) {
+          document.querySelector('[data-cmd="snapshot"]').click();
+        } else {
+          document.querySelector(ev.shiftKey ? '[data-cmd="save-as"]' : '[data-cmd="save"]').click();
+        }
         ev.preventDefault(); return;
       }
       if (ev.key === 'o' || ev.key === 'O') {
@@ -631,6 +669,11 @@ var Tools = (function () {
     if (ev.key === 'Delete' || ev.key === 'Backspace') {
       app.deleteSelectedPixels(); ev.preventDefault(); return;
     }
+    if (ev.key === 'F2') {
+      var d3 = app.getDoc();
+      if (d3 && d3.activeId) LayersPanel.beginRename(d3.activeId);
+      ev.preventDefault(); return;
+    }
 
     // Tool shortcuts (single character)
     if (ev.key === 'v' || ev.key === 'V') { setTool('pick'); return; }
@@ -665,6 +708,16 @@ var Tools = (function () {
   }
   function onKeyUp(ev) {
     if (ev.key === ' ') { app.spaceDown = false; app.stageEl.classList.remove('panning'); }
+    if (cur.raisePreviewActive && (ev.key === 'Control' || ev.key === 'Meta' || !(ev.ctrlKey || ev.metaKey))) {
+      _clearRaisePreview();
+    }
+  }
+  function _clearRaisePreview() {
+    if (!cur.raisePreviewActive) return;
+    cur.raisePreviewActive = false;
+    cur.raiseCycle = null;
+    app.raiseLayerPreviewId = null;
+    app.requestRender();
   }
 
   // ---------- pan / zoom ----------

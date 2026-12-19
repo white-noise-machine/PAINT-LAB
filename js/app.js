@@ -105,6 +105,24 @@
   };
 
   // ---------- rendering ----------
+  // Render-only override: when App.raiseLayerPreviewId is set, that layer is
+  // composited last (visually on top) without touching the real layer order
+  // or history. Used by Ctrl-click on the canvas to peek a layer above others.
+  App.raiseLayerPreviewId = null;
+  function _applyRaisePreview(doc) {
+    var id = App.raiseLayerPreviewId;
+    if (!id) return doc;
+    var si = Doc.layerIndex(doc, id);
+    if (si < 0 || si === doc.layers.length - 1) return doc;
+    var layers = doc.layers.slice();
+    var src = layers.splice(si, 1)[0];
+    layers.push(src);
+    return Doc.newDoc({
+      width: doc.width, height: doc.height,
+      layers: layers, activeId: doc.activeId, selection: doc.selection
+    });
+  }
+
   App.requestRender = function () {
     if (App._renderQueued) return;
     App._renderQueued = true;
@@ -144,9 +162,9 @@
         width: App.live.width, height: App.live.height,
         layers: previewLayers, activeId: App.live.activeId, selection: App.live.selection
       });
-      Render.composite(previewDoc, App.composite, App.floating);
+      Render.composite(_applyRaisePreview(previewDoc), App.composite, App.floating);
     } else {
-      Render.composite(App.live, App.composite, App.floating);
+      Render.composite(_applyRaisePreview(App.live), App.composite, App.floating);
     }
     Render.drawStage(App.stageEl, App.composite, App.viewport, App.viewportEl);
     // Brush preview circle (erase tool)
@@ -319,6 +337,21 @@
     if (!L || L.locked) return;
     var newDoc = Doc.replaceLayer(doc, L.id, { x: L.x + dx, y: L.y + dy });
     App.commit(newDoc);
+  };
+
+  // Move a layer to the very top of the stack (end of the layers array =
+  // highest z). One undo step. No-op if it's already on top.
+  App.moveLayerToTop = function (id) {
+    var doc = App.getDoc();
+    var si = Doc.layerIndex(doc, id);
+    if (si < 0 || si === doc.layers.length - 1) return;
+    var layers = doc.layers.slice();
+    var src = layers.splice(si, 1)[0];
+    layers.push(src);
+    App.commit(Doc.newDoc({
+      width: doc.width, height: doc.height,
+      layers: layers, activeId: doc.activeId, selection: doc.selection
+    }));
   };
 
   App.reorderLayer = function (srcId, targetId, where) {
@@ -552,6 +585,114 @@
       opBaseline = null;
     });
 
+    // Grow/Shrink selection — slider + number input, live preview. One undo
+    // step per interaction (baseline captured on pointerdown, committed on
+    // pointerup/change). Px vs % is controlled by #grow-unit.
+    (function wireGrowSelection() {
+      var slider = document.getElementById('grow-slider');
+      var num = document.getElementById('grow-amount');
+      var unit = document.getElementById('grow-unit');
+      var applyBtn = document.getElementById('btn-grow-apply');
+      var sourceMask = null;   // mask to grow from (snapshot at interaction start)
+      var baseline = null;     // history baseline for one-step commit
+
+      function amountInPx() {
+        var v = parseFloat(num.value) || 0;
+        if (unit.value === 'px') return Math.round(v);
+        var doc = App.getDoc();
+        if (!doc || !doc.selection) return 0;
+        var bb = Selection.bbox(doc.selection);
+        if (!bb) return 0;
+        var ref = Math.min(bb.w, bb.h);
+        return Math.round(ref * v / 100);
+      }
+      function previewFromSource(n) {
+        if (!sourceMask) return;
+        var doc = App.getDoc();
+        if (!doc) return;
+        var grown = Selection.grow(sourceMask, n);
+        var updated = Doc.newDoc({
+          width: doc.width, height: doc.height,
+          layers: doc.layers.slice(),
+          activeId: doc.activeId,
+          selection: grown
+        });
+        App.setDocLive(updated);
+        App.requestRender();
+      }
+      function beginInteraction() {
+        var doc = App.getDoc();
+        if (!doc || !doc.selection) return false;
+        sourceMask = Selection.cloneMask(doc.selection);
+        baseline = App.history.current();
+        return true;
+      }
+      function endInteraction() {
+        if (!baseline) { sourceMask = null; return; }
+        var n = amountInPx();
+        if (n === 0) {
+          // No change — restore live to baseline and drop it.
+          App.setDocLive(baseline);
+          App.requestRender();
+          baseline = null; sourceMask = null;
+          return;
+        }
+        // Replace history top with baseline, then push live as one step.
+        if (App.history.past.length) {
+          App.history.past[App.history.past.length - 1] = baseline;
+        }
+        App.commit(App.live);
+        baseline = null; sourceMask = null;
+        slider.value = '0';
+        num.value = '0';
+      }
+
+      // Slider → live preview.
+      slider.addEventListener('pointerdown', function () {
+        if (!beginInteraction()) return;
+        num.value = slider.value; // sync
+      });
+      slider.addEventListener('input', function () {
+        if (!sourceMask) return;
+        num.value = slider.value;
+        previewFromSource(amountInPx());
+      });
+      slider.addEventListener('change', function () { endInteraction(); });
+
+      // Number input → live preview as the user types/arrows, commit on blur
+      // or Enter. Arrow keys natively step by 1 (or by step=1).
+      num.addEventListener('focus', function () {
+        if (!sourceMask) beginInteraction();
+      });
+      num.addEventListener('input', function () {
+        if (!sourceMask) return;
+        // keep slider in sync when the number is within its range
+        var v = parseFloat(num.value);
+        if (!isNaN(v)) {
+          var clamped = Math.max(-100, Math.min(100, v));
+          slider.value = String(clamped);
+        }
+        previewFromSource(amountInPx());
+      });
+      num.addEventListener('change', function () { endInteraction(); });
+      num.addEventListener('blur', function () { endInteraction(); });
+      num.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') { num.blur(); }
+      });
+      // Unit change: reinterpret the same number against the new unit.
+      unit.addEventListener('change', function () {
+        if (sourceMask) previewFromSource(amountInPx());
+      });
+      // Apply button is a safety net — same as committing.
+      applyBtn.addEventListener('click', function () {
+        if (!sourceMask) {
+          if (!beginInteraction()) return;
+          previewFromSource(amountInPx());
+        }
+        endInteraction();
+      });
+    })();
+
     document.getElementById('blend-select').addEventListener('change', function () {
       var doc = App.getDoc();
       var L = Doc.findLayer(doc, doc.activeId);
@@ -701,6 +842,8 @@
       case 'save-ora':   saveAs('ora'); break;
       case 'save':       quickSave(); break;
       case 'save-as':    saveAs(App.saveFormat || 'ora'); break;
+      case 'snapshot':   manualSnapshot(); break;
+      case 'snapshots':  openSnapshotsDialog(); break;
       case 'undo': App.undo(); break;
       case 'redo': App.redo(); break;
       case 'zoom-fit': App._fitView(); App.requestRender(); break;
@@ -728,6 +871,12 @@
         break;
       }
       case 'paste-new-layer': pasteFromClipboardAsNewLayer(); break;
+      case 'paste': pasteFromClipboardIntoActive(); break;
+      case 'cut': App.cutSelection(); break;
+      case 'cut-to-new-layer': App.cutSelectionToNewLayer(); break;
+      case 'copy-to-new-layer': App.copySelectionToNewLayer(); break;
+      case 'copy': App.copySelection(); break;
+      case 'copy-merged': App.copyMerged(); break;
       case 'feather': {
         var doc = App.getDoc();
         if (!doc.selection) break;
@@ -757,13 +906,22 @@
         UI.flashToast('Saved ' + (App.saveName || _defaultName(fmt)));
       })
       .catch(function (err) {
-        console.warn('save failed', err);
-        UI.flashToast('Save failed');
+        console.error('save failed', err);
+        UI.flashToast('Save failed — previous file preserved');
+        alert('Save failed:\n\n' + (err && err.message ? err.message : err) +
+              '\n\nYour previous file on disk has NOT been overwritten. ' +
+              'Use Save As… to write a fresh copy.');
       });
   }
   function saveAs(fmt) {
     var doc = App.getDoc();
     if (!doc) return;
+    // Only .ora is a true "working file" save that binds future Ctrl+S to the
+    // chosen handle. PNG/JPG are one-off exports: they write the flattened
+    // image to the picked file, but do NOT change App.saveHandle / saveName /
+    // saveFormat and do NOT mark the doc as saved. So a mid-session PNG export
+    // can't silently swap your working file out from under you.
+    var isExport = (fmt !== 'ora');
     var name = App.saveName && _matchExt(App.saveName, fmt)
       ? App.saveName
       : _defaultName(fmt);
@@ -779,23 +937,27 @@
         if (!window.showSaveFilePicker) {
           return FileIO.buildBlob(fmt, doc).then(function (blob) {
             FileIO.legacyDownload(blob, name);
-            App.saveFormat = fmt;
-            App.saveName = name;
-            App.markSaved();
-            App.refreshTitle();
-            UI.flashToast('Downloaded ' + name);
+            if (!isExport) {
+              App.saveFormat = fmt;
+              App.saveName = name;
+              App.markSaved();
+              App.refreshTitle();
+            }
+            UI.flashToast((isExport ? 'Exported ' : 'Downloaded ') + name);
           });
         }
         return null; // user cancelled
       }
       return FileIO.buildBlob(fmt, doc).then(function (blob) {
         return FileIO.writeToHandle(blob, handle).then(function () {
-          App.saveHandle = handle;
-          App.saveFormat = fmt;
-          App.saveName = handle.name || name;
-          App.markSaved();
-          App.refreshTitle();
-          UI.flashToast('Saved ' + App.saveName);
+          if (!isExport) {
+            App.saveHandle = handle;
+            App.saveFormat = fmt;
+            App.saveName = handle.name || name;
+            App.markSaved();
+            App.refreshTitle();
+          }
+          UI.flashToast((isExport ? 'Exported ' : 'Saved ') + (handle.name || name));
         });
       });
     }).catch(function (err) {
@@ -810,6 +972,110 @@
     if (fmt === 'ora') return name.endsWith('.ora');
     return false;
   }
+
+  // ---------- autosave snapshots (manual + onclose) ----------
+  function manualSnapshot(label) {
+    var doc = App.getDoc();
+    if (!doc) { UI.flashToast('Nothing to snapshot'); return; }
+    Autosave.snapshot(doc, label || 'manual').then(function () {
+      UI.flashToast('Snapshot saved');
+    }).catch(function (err) {
+      console.warn('snapshot failed', err);
+      UI.flashToast('Snapshot failed');
+    });
+  }
+
+  // Synchronous-looking snapshot used during beforeunload. IndexedDB writes
+  // are async; the browser gives us a small window to finish during unload.
+  // Best-effort — may not always complete on a hard crash.
+  function unloadSnapshot() {
+    var doc = App.getDoc();
+    if (!doc) return;
+    if (!App.hasUnsavedChanges()) return; // nothing new since last on-disk save
+    try { Autosave.snapshot(doc, 'onclose'); } catch (e) { /* best effort */ }
+  }
+
+  function _fmtTime(ms) {
+    var d = new Date(ms);
+    var pad = function (n) { return n < 10 ? '0' + n : '' + n; };
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+      ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+
+  function openSnapshotsDialog() {
+    Autosave.list().then(function (items) {
+      var overlay = document.createElement('div');
+      overlay.className = 'modal';
+      var card = document.createElement('div');
+      card.className = 'modal-card';
+      card.style.minWidth = '420px';
+      var head = document.createElement('div');
+      head.className = 'modal-head';
+      head.textContent = 'Snapshots (newest first, max ' + Autosave.MAX_SNAPSHOTS + ')';
+      var body = document.createElement('div');
+      body.className = 'modal-body';
+      if (!items.length) {
+        var empty = document.createElement('div');
+        empty.textContent = 'No snapshots yet. Use Snapshot (Ctrl+Alt+S) to take one.';
+        body.appendChild(empty);
+      } else {
+        items.forEach(function (it) {
+          var row = document.createElement('div');
+          row.className = 'row';
+          row.style.justifyContent = 'space-between';
+          var info = document.createElement('span');
+          info.textContent = _fmtTime(it.savedAt) + ' · ' + it.width + '×' + it.height +
+            ' · ' + it.layerCount + ' layer' + (it.layerCount === 1 ? '' : 's') +
+            ' · ' + it.label;
+          var actions = document.createElement('span');
+          var restore = document.createElement('button');
+          restore.className = 'opt-btn primary';
+          restore.textContent = 'Restore';
+          restore.addEventListener('click', function () {
+            if (App.hasUnsavedChanges() && !confirm('Discard current unsaved work and restore this snapshot?')) return;
+            Autosave.load(it.id).then(function (doc) {
+              App.replaceDoc(doc, { force: true });
+              App._fitView();
+              if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+              UI.flashToast('Snapshot restored');
+            }).catch(function (err) {
+              alert('Restore failed: ' + err.message);
+            });
+          });
+          var del = document.createElement('button');
+          del.className = 'opt-btn';
+          del.textContent = 'Delete';
+          del.style.marginLeft = '6px';
+          del.addEventListener('click', function () {
+            if (!confirm('Delete this snapshot?')) return;
+            Autosave.remove(it.id).then(function () {
+              if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+              openSnapshotsDialog();
+            });
+          });
+          actions.appendChild(restore); actions.appendChild(del);
+          row.appendChild(info); row.appendChild(actions);
+          body.appendChild(row);
+        });
+      }
+      var foot = document.createElement('div');
+      foot.className = 'modal-foot';
+      var close = document.createElement('button');
+      close.className = 'opt-btn';
+      close.textContent = 'Close';
+      close.addEventListener('click', function () { if (overlay.parentNode) overlay.parentNode.removeChild(overlay); });
+      foot.appendChild(close);
+      card.appendChild(head); card.appendChild(body); card.appendChild(foot);
+      overlay.appendChild(card);
+      document.body.appendChild(overlay);
+    }).catch(function (err) {
+      alert('Could not list snapshots: ' + err.message);
+    });
+  }
+
+  App._manualSnapshot = manualSnapshot;
+  App._unloadSnapshot = unloadSnapshot;
+  App._openSnapshotsDialog = openSnapshotsDialog;
 
   function _closeAllDropdowns() {
     document.querySelectorAll('.dropdown').forEach(function (d) { d.classList.add('hidden'); });
@@ -879,6 +1145,12 @@
   }
 
   function pasteFromClipboardAsNewLayer() {
+    pasteFromClipboard(function (canvas) { App.pasteCanvasAsNewLayer(canvas); });
+  }
+  function pasteFromClipboardIntoActive() {
+    pasteFromClipboard(function (canvas) { App.pasteCanvas(canvas); });
+  }
+  function pasteFromClipboard(handler) {
     if (!navigator.clipboard || !navigator.clipboard.read) {
       alert('Clipboard read not supported. Press Ctrl+V to paste.');
       return;
@@ -890,7 +1162,7 @@
           if (types[j].indexOf('image/') === 0) {
             return items[i].getType(types[j]).then(function (blob) {
               return FileIO.loadImageFromBlob(blob).then(function (img) {
-                App.pasteCanvasAsNewLayer(FileIO.imageToCanvas(img));
+                handler(FileIO.imageToCanvas(img));
               });
             });
           }
@@ -1167,6 +1439,69 @@
   App.copyMerged = function () { _copy(/*merged*/ true, /*cut*/ false); };
   App.cutSelection = function () { _copy(/*merged*/ false, /*cut*/ true); };
 
+  // Copy the selected pixels of the active layer into a NEW layer placed
+  // directly above it at the same document position. Source layer unchanged.
+  App.copySelectionToNewLayer = function () { _selectionToNewLayer(/*cut*/ false); };
+
+  // Cut the selected pixels of the active layer into a NEW layer placed
+  // directly above it at the same document position. One undo step.
+  App.cutSelectionToNewLayer = function () { _selectionToNewLayer(/*cut*/ true); };
+
+  function _selectionToNewLayer(cut) {
+    var doc = App.getDoc();
+    if (!doc.selection) return;
+    var L = Doc.findLayer(doc, doc.activeId);
+    if (!L) return;
+    if (cut && L.locked) return;
+    var bb = Selection.bbox(doc.selection);
+    if (!bb) return;
+
+    // Build the new layer canvas: active layer content clipped to selection,
+    // cropped to the selection bbox.
+    var piece = Doc.makeCanvas(bb.w, bb.h);
+    var pctx = piece.getContext('2d');
+    pctx.drawImage(L.canvas, L.x - bb.x, L.y - bb.y);
+    pctx.globalCompositeOperation = 'destination-in';
+    pctx.drawImage(doc.selection, -bb.x, -bb.y);
+    pctx.globalCompositeOperation = 'source-over';
+
+    // If nothing opaque landed in the piece, bail (no-op).
+    try {
+      var data = pctx.getImageData(0, 0, bb.w, bb.h).data;
+      var any = false;
+      for (var i = 3; i < data.length; i += 4) { if (data[i] >= 10) { any = true; break; } }
+      if (!any) return;
+    } catch (e) { /* tainted — proceed */ }
+
+    var newLayer = Doc.newLayer({
+      name: L.name + (cut ? ' (cut)' : ' (copy)'),
+      canvas: piece, x: bb.x, y: bb.y,
+      visible: true, locked: false, opacity: L.opacity, blend: L.blend
+    });
+
+    var layers = doc.layers.slice();
+    var idx = _findIdx(layers, L.id);
+    if (cut) {
+      var erased = Doc.cloneCanvas(L.canvas);
+      var ectx = erased.getContext('2d');
+      ectx.globalCompositeOperation = 'destination-out';
+      ectx.drawImage(doc.selection, -L.x, -L.y);
+      ectx.globalCompositeOperation = 'source-over';
+      layers[idx] = Doc.newLayer({
+        id: L.id, name: L.name, canvas: erased,
+        x: L.x, y: L.y,
+        visible: L.visible, locked: L.locked, opacity: L.opacity, blend: L.blend
+      });
+    }
+    layers.splice(idx + 1, 0, newLayer);
+
+    App.commit(Doc.newDoc({
+      width: doc.width, height: doc.height,
+      layers: layers, activeId: newLayer.id, selection: doc.selection
+    }));
+    LayersPanel.beginRename(newLayer.id);
+  }
+
   function _copy(merged, cut) {
     var doc = App.getDoc();
     if (!doc.selection) return;
@@ -1353,12 +1688,39 @@
 
     window.addEventListener('resize', function () { App.requestRender(); });
 
+    // Ask the browser to persist IndexedDB storage, then check for a
+    // snapshot from a prior session. If one exists, prompt to restore.
+    Autosave.requestPersist();
+    Autosave.list().then(function (items) {
+      if (!items.length) return;
+      var newest = items[0];
+      var ago = Math.round((Date.now() - newest.savedAt) / 1000);
+      var when = ago < 60 ? ago + 's ago'
+        : ago < 3600 ? Math.round(ago / 60) + ' min ago'
+        : _fmtTime(newest.savedAt);
+      var msg = 'Found an autosaved snapshot (' + when + ', ' +
+        newest.width + '×' + newest.height + ', ' +
+        newest.layerCount + ' layer' + (newest.layerCount === 1 ? '' : 's') +
+        ', ' + newest.label + ').\n\nRestore it?\n\n' +
+        'OK = restore the snapshot\nCancel = keep the sample document (you can still open Snapshots… to pick a different one)';
+      if (confirm(msg)) {
+        Autosave.load(newest.id).then(function (doc) {
+          App.replaceDoc(doc, { force: true });
+          App._fitView();
+          App.requestRender();
+          UI.flashToast('Snapshot restored');
+        }).catch(function (err) {
+          alert('Restore failed: ' + err.message);
+        });
+      }
+    }).catch(function () { /* no DB yet is fine */ });
+
     // Expose for tests
     window.PaintLab = {
       App: App, Doc: Doc, Render: Render, HitTest: HitTest,
       FileIO: FileIO, UI: UI, LayersPanel: LayersPanel, Tools: Tools,
       Selection: Selection, Floating: Floating, Resize: Resize,
-      Eraser: Eraser
+      Eraser: Eraser, Autosave: Autosave
     };
   }
 

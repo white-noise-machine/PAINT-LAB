@@ -30,6 +30,10 @@ var UI = (function () {
   function setupUnloadWarning(app) {
     window.addEventListener('beforeunload', function (ev) {
       if (app.hasUnsavedChanges()) {
+        // Fire a best-effort snapshot to IndexedDB. The browser gives us a
+        // small window during unload; this won't always complete on hard
+        // crashes but reliably works on tab close / reload / navigation.
+        if (app._unloadSnapshot) app._unloadSnapshot();
         ev.preventDefault();
         ev.returnValue = '';
         return '';
