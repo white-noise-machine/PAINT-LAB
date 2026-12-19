@@ -136,7 +136,7 @@ body {
   cursor: default;
 }
 #stage { cursor: default; }
-#stage.cur-pick    { cursor: default; }
+#stage.cur-pick    { cursor: move; }
 #stage.cur-cross   {
   cursor:
     url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'><line x1='11.5' y1='4' x2='11.5' y2='19' stroke='white' stroke-width='3'/><line x1='4' y1='11.5' x2='19' y2='11.5' stroke='white' stroke-width='3'/><line x1='11.5' y1='4' x2='11.5' y2='19' stroke='black' stroke-width='1.2'/><line x1='4' y1='11.5' x2='19' y2='11.5' stroke='black' stroke-width='1.2'/><rect x='15.5' y='1.5' width='7' height='5' fill='none' stroke='white' stroke-width='2.2'/><rect x='15.5' y='1.5' width='7' height='5' fill='none' stroke='%23bbbbbb' stroke-width='0.9' stroke-dasharray='1.6 1.2'/></svg>") 12 12,

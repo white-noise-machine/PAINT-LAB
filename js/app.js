@@ -173,14 +173,17 @@
       _drawBrushPreview();
     }
     App._updateHoverOverlay();
-    // Selection outline
+    // Selection outline — hidden when the user toggles Ctrl+H ("Hide Extras"
+    // in Photoshop). The selection itself stays active; only the ants are
+    // suppressed. An in-progress drag rect is always shown so the user can
+    // see what they're selecting.
     var mask = App.live.selection;
     if (App.liveSelectionRect) {
       // show the in-progress drag rect instead of the committed one
       var r = App.liveSelectionRect;
       var tmp = Selection.rect(App.live.width, App.live.height, r.x, r.y, r.w, r.h);
       Render.drawSelectionOutline(App.stageEl, tmp, App.viewport, App._antsOffset);
-    } else if (App.floating && mask) {
+    } else if (App.floating && mask && !App.antsHidden) {
       // During a move/transform, shift the original selection mask by the
       // floating piece's displacement so the ants preserve the exact shape
       // (including holes) at its new position.
@@ -189,7 +192,7 @@
       var dy = f.y - f.originBBox.y;
       var shifted = App._getShiftedMask(mask, dx, dy);
       Render.drawSelectionOutline(App.stageEl, shifted, App.viewport, App._antsOffset);
-    } else if (mask) {
+    } else if (mask && !App.antsHidden) {
       Render.drawSelectionOutline(App.stageEl, mask, App.viewport, App._antsOffset);
     }
     // Resize handles

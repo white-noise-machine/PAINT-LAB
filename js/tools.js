@@ -109,6 +109,15 @@ var Tools = (function () {
       case 'zoom': s.classList.add('cur-zoom-in'); break;
     }
   }
+  function _maybeRestoreTempMoveAfterDrag(ev) {
+    // If a temp-Move drag just ended and Ctrl has already been released
+    // (so the keyup's restore was skipped mid-drag), restore the tool now.
+    if (cur.tempMoveFromTool && !(ev && ev.ctrlKey)) {
+      var prev = cur.tempMoveFromTool;
+      cur.tempMoveFromTool = null;
+      setTool(prev);
+    }
+  }
   function _ctrlCursorOn(ev) {
     if ((ev.key === 'Alt' || ev.key === 'Control' || ev.key === 'Meta') && cur.tool === 'zoom') {
       app.stageEl.classList.remove('cur-zoom-in');
@@ -116,8 +125,14 @@ var Tools = (function () {
       return;
     }
     if (ev.key !== 'Control') return;
-    if (cur.tool === 'pick') return;  // Pick already picks without Ctrl
-    app.stageEl.classList.add('cur-ctrl');
+    // Temp-Move: while Ctrl is held, any non-pick tool swaps to pick (Move),
+    // so the user can grab and drag from any tool. Released Ctrl restores.
+    // The temporary swap is suppressed if a drag/erase/transform is active.
+    if (cur.tool !== 'pick' && !cur.dragging && !cur.selDragging &&
+        !cur.movingFloat && !cur.erasing && !cur.zoomDragging && !app.transform) {
+      cur.tempMoveFromTool = cur.tool;
+      setTool('pick');
+    }
   }
   function _ctrlCursorOff(ev) {
     if (ev && (ev.key === 'Alt' || ev.key === 'Control' || ev.key === 'Meta') && cur.tool === 'zoom') {
@@ -126,7 +141,11 @@ var Tools = (function () {
       return;
     }
     if (ev && ev.key && ev.key !== 'Control') return;
-    app.stageEl.classList.remove('cur-ctrl');
+    // Restore previously-active tool if we swapped for temp-Move.
+    if (cur.tempMoveFromTool && !cur.dragging && !cur.movingFloat) {
+      setTool(cur.tempMoveFromTool);
+      cur.tempMoveFromTool = null;
+    }
   }
 
   // ---------- coordinates ----------
@@ -173,6 +192,19 @@ var Tools = (function () {
       _drawZoomMarquee();
       return;
     }
+    // If a Ctrl longpress is armed and the user moves past the threshold,
+    // cancel it: the gesture becomes a Move drag instead of a raise.
+    if (cur.ctrlPress && !cur.ctrlPress.fired) {
+      var dCx = p.sx - cur.ctrlPress.startSx;
+      var dCy = p.sy - cur.ctrlPress.startSy;
+      if (Math.abs(dCx) + Math.abs(dCy) > DRAG_PX) {
+        _cancelCtrlLongpress();
+        // Start a Move drag from here, using the stored start point so the
+        // drag feels continuous (without this the layer wouldn't start
+        // moving until the next mousemove).
+        _beginMoveFromCtrlDrag(ev, p);
+      }
+    }
     if (cur.tool === 'erase') {
       cur.brushX = p.x; cur.brushY = p.y;
       app.requestRender();
@@ -199,46 +231,32 @@ var Tools = (function () {
 
     var ctrl = ev.ctrlKey || ev.metaKey;
 
-    // Ctrl+click on the canvas: pick a layer under the cursor and visually
-    // raise it to the top (render-only, cleared on mouseup / key-up).
-    // Repeated Ctrl-clicks at the same spot cycle DOWN through overlapping
-    // layers, revealing ones hidden underneath. Any click elsewhere resets
-    // the cycle. Ctrl+Shift+click: actually move the currently-cycled layer
-    // to the top of the stack (one undo step). The Zoom tool uses Ctrl as
-    // its zoom-out modifier, so it's exempt.
+    // Ctrl-held click on the canvas (all tools except Zoom, where Ctrl is
+    // the zoom-out modifier): arms a longpress timer. Three outcomes:
+    //  - Hold still for LONGPRESS_MS → raise the layer under the cursor
+    //    (render-only; cycles through overlapping layers on repeated
+    //    longpresses at the same spot). Ctrl+Shift longpress promotes to
+    //    top for real (one undo step).
+    //  - Release before the timer and without moving → quick pick: set the
+    //    topmost layer under the cursor active.
+    //  - Move past the drag threshold → cancel the longpress, fall through
+    //    to the Move-drag path.
     if (ctrl && cur.tool !== 'zoom') {
-      var hits = HitTest.pickAll(app.getDoc(), p.x, p.y);
-      if (!hits.length) { _clearRaisePreview(); cur.raiseCycle = null; return; }
-      var px = Math.round(p.x), py = Math.round(p.y);
-      var CYCLE_TOL = 3;
-      var rc = cur.raiseCycle;
-      var sameSpot = rc && Math.abs(rc.x - px) <= CYCLE_TOL && Math.abs(rc.y - py) <= CYCLE_TOL;
-      var idx;
-      if (sameSpot) {
-        idx = (rc.index + 1) % hits.length;
-      } else {
-        idx = 0;
-      }
-      var target = hits[idx];
-      cur.raiseCycle = { x: px, y: py, index: idx };
-      app.setActive(target.id);
-      if (ev.shiftKey) {
-        app.moveLayerToTop(target.id);
-        _clearRaisePreview();
-        cur.raiseCycle = null;
-      } else {
-        app.raiseLayerPreviewId = target.id;
-        cur.raisePreviewActive = true;
-        app.requestRender();
-      }
+      _armCtrlLongpress(ev, p);
       ev.preventDefault();
       return;
     }
 
-    if (cur.tool === 'pick') { pickOnDown(ev, p, ctrl); return; }
+    if (cur.tool === 'pick' || cur.tool === 'move') {
+      // Unified Move tool: if a selection is present, drag the selected
+      // pixels (floating piece); otherwise drag the whole layer.
+      var curDoc = app.getDoc();
+      if (curDoc && curDoc.selection) { movePixelsDown(ev, p); }
+      else { pickOnDown(ev, p, ctrl); }
+      return;
+    }
     if (cur.tool === 'rect') { rectSelectDown(ev, p); return; }
     if (cur.tool === 'wand') { wandDown(ev, p); return; }
-    if (cur.tool === 'move') { movePixelsDown(ev, p); return; }
     if (cur.tool === 'erase') { eraseDown(ev, p); return; }
     if (cur.tool === 'bucket') { bucketDown(ev, p); return; }
     if (cur.tool === 'zoom') { zoomDown(ev, p); return; }
@@ -246,11 +264,23 @@ var Tools = (function () {
 
   function onUp(ev) {
     if (ev.button !== 0) return;
+    // Resolve a pending Ctrl longpress: fired → leave the preview up;
+    // didn't fire → quick-pick the top layer at mousedown spot.
+    if (cur.ctrlPress) {
+      var cp = cur.ctrlPress;
+      if (!cp.fired) {
+        var hit = HitTest.pickTop(app.getDoc(), cp.docX, cp.docY);
+        if (hit) app.setActive(hit.id);
+      }
+      _cancelCtrlLongpress();
+      return;
+    }
     if (cur.dragging) {
       var moved = cur.dragThresholdMet;
       cur.dragging = false;
       if (moved) app.commitDragResult(cur.dragPreDoc);
       cur.dragPreDoc = null; cur.dragLayerId = null; cur.dragThresholdMet = false;
+      _maybeRestoreTempMoveAfterDrag(ev);
       return;
     }
     if (cur.selDragging) {
@@ -271,6 +301,7 @@ var Tools = (function () {
     if (cur.movingFloat) {
       cur.movingFloat = false;
       app.commitFloatingMove();
+      _maybeRestoreTempMoveAfterDrag(ev);
       return;
     }
     if (cur.erasing) {
@@ -508,10 +539,11 @@ var Tools = (function () {
   // ---------- Move Pixels ----------
   function movePixelsDown(ev, p) {
     var doc = app.getDoc();
-    // Move the whole active layer when there's no selection, or when the
-    // click lands outside the current selection. Only clicks INSIDE the
-    // selection lift pixels into a floating piece.
-    if (!app.floating && (!doc.selection || !Selection.contains(doc.selection, p.x, p.y))) {
+    // If there's a selection, the Move tool always moves the lifted
+    // selection — the user does not need to click INSIDE the selection
+    // (matches Photoshop). Without a selection, moves the whole active
+    // layer.
+    if (!app.floating && !doc.selection) {
       pickOnDown(ev, p, false);
       return;
     }
@@ -624,6 +656,14 @@ var Tools = (function () {
         else app.copySelectionToNewLayer();
         ev.preventDefault(); return;
       }
+      if (ev.shiftKey && (ev.key === 'h' || ev.key === 'H')) {
+        app.antsHidden = !app.antsHidden;
+        app.requestRender();
+        if (typeof UI !== 'undefined' && UI.flashToast) {
+          UI.flashToast(app.antsHidden ? 'Selection edges hidden' : 'Selection edges shown');
+        }
+        ev.preventDefault(); return;
+      }
       if (ev.key === 's' || ev.key === 'S') {
         if (ev.altKey) {
           document.querySelector('[data-cmd="snapshot"]').click();
@@ -679,7 +719,7 @@ var Tools = (function () {
     if (ev.key === 'v' || ev.key === 'V') { setTool('pick'); return; }
     if (ev.key === 's' || ev.key === 'S') { setTool('rect'); return; }
     if (ev.key === 'w' || ev.key === 'W') { setTool('wand'); return; }
-    if (ev.key === 'm' || ev.key === 'M') { setTool('move'); return; }
+    if (ev.key === 'm' || ev.key === 'M') { setTool('pick'); return; }
     if (ev.key === 'e' || ev.key === 'E') { setTool('erase'); return; }
     if (ev.key === 'k' || ev.key === 'K') { setTool('bucket'); return; }
     if (ev.key === 'h' || ev.key === 'H') { setTool('hand'); return; }
@@ -711,6 +751,10 @@ var Tools = (function () {
     if (cur.raisePreviewActive && (ev.key === 'Control' || ev.key === 'Meta' || !(ev.ctrlKey || ev.metaKey))) {
       _clearRaisePreview();
     }
+    // Ctrl released before the longpress fired → cancel the pending raise.
+    if (cur.ctrlPress && (ev.key === 'Control' || ev.key === 'Meta')) {
+      _cancelCtrlLongpress();
+    }
   }
   function _clearRaisePreview() {
     if (!cur.raisePreviewActive) return;
@@ -718,6 +762,66 @@ var Tools = (function () {
     cur.raiseCycle = null;
     app.raiseLayerPreviewId = null;
     app.requestRender();
+  }
+
+  // ---------- Ctrl longpress: raise-layer trigger ----------
+  //
+  // Ctrl+mousedown arms a timer. If the user holds still until it fires,
+  // the layer under the cursor is raised (render-only) — a repeated
+  // longpress at the same spot cycles through overlapping layers. Ctrl+
+  // Shift+longpress promotes to the top for real. Any mouse movement past
+  // the drag threshold OR a mouseup before the timer fires cancels: a
+  // mouseup before the timer with no movement does a quick pick (sets
+  // the top layer active).
+  var LONGPRESS_MS = 400;
+  cur.ctrlPress = null; // { startSx, startSy, timer, shift, docX, docY }
+
+  function _armCtrlLongpress(ev, p) {
+    _cancelCtrlLongpress();
+    var startSx = p.sx, startSy = p.sy;
+    var shift = !!ev.shiftKey;
+    var docX = p.x, docY = p.y;
+    cur.ctrlPress = {
+      startSx: startSx, startSy: startSy,
+      docX: docX, docY: docY,
+      shift: shift,
+      fired: false,
+      timer: setTimeout(function () {
+        if (!cur.ctrlPress) return;
+        cur.ctrlPress.fired = true;
+        _fireLongpressRaise(cur.ctrlPress.docX, cur.ctrlPress.docY, cur.ctrlPress.shift);
+      }, LONGPRESS_MS)
+    };
+  }
+  function _cancelCtrlLongpress() {
+    if (!cur.ctrlPress) return;
+    if (cur.ctrlPress.timer) clearTimeout(cur.ctrlPress.timer);
+    cur.ctrlPress = null;
+  }
+  function _beginMoveFromCtrlDrag(ev, p) {
+    var curDoc = app.getDoc();
+    if (curDoc && curDoc.selection) { movePixelsDown(ev, p); }
+    else { pickOnDown(ev, p, false); }
+  }
+  function _fireLongpressRaise(x, y, shift) {
+    var hits = HitTest.pickAll(app.getDoc(), x, y);
+    if (!hits.length) { _clearRaisePreview(); return; }
+    var px = Math.round(x), py = Math.round(y);
+    var CYCLE_TOL = 3;
+    var rc = cur.raiseCycle;
+    var sameSpot = rc && Math.abs(rc.x - px) <= CYCLE_TOL && Math.abs(rc.y - py) <= CYCLE_TOL;
+    var idx = sameSpot ? (rc.index + 1) % hits.length : 0;
+    var target = hits[idx];
+    cur.raiseCycle = { x: px, y: py, index: idx };
+    app.setActive(target.id);
+    if (shift) {
+      app.moveLayerToTop(target.id);
+      _clearRaisePreview();
+    } else {
+      app.raiseLayerPreviewId = target.id;
+      cur.raisePreviewActive = true;
+      app.requestRender();
+    }
   }
 
   // ---------- pan / zoom ----------
